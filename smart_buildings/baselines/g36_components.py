@@ -28,26 +28,26 @@ class PolicyConfig:
     """Typed 24-parameter configuration shared across physics, RLS, and Optuna."""
 
     # Block 1: Supervisory
-    eco_frost_temp_k: float = 279.0
-    cold_setback_max_drop_k: float = 12.0
-    holiday_grace_min: int = 50
+    eco_frost_temp_k: float = 275.5
+    cold_setback_max_drop_k: float = 18.5
+    holiday_grace_min: int = 35
     lunch_relax_k: float = 0.50
     lunch_guard_min: int = 45
-    margin_heat_k: float = 0.15
-    margin_cool_k: float = 0.15
-    coast_window_min: int = 25
+    margin_heat_k: float = 0.30
+    margin_cool_k: float = 0.35
+    coast_window_min: int = 10
     # Block 2: ASHRAE G36
     small_zone_boost: float = 0.10
-    damper_full_k: float = 1.60
-    reheat_full_k: float = 2.50
-    max_heat_damper: float = 0.25
+    damper_full_k: float = 1.20
+    reheat_full_k: float = 1.20
+    max_heat_damper: float = 1.00
     cool_gain: float = 3.00
     kp_ahu: float = 0.60
-    ki_ahu: float = 0.02
+    ki_ahu: float = 0.35
     damper_starve_thresh: float = 0.85
     p_step_up: float = 0.08
     p_step_down: float = 0.04
-    reheat_expand_thresh: float = 0.82
+    reheat_expand_thresh: float = 0.65
     hws_min_frac: float = 0.75
     hws_hyst_k: float = 0.40
     precool_tou_delta_k: float = 0.50

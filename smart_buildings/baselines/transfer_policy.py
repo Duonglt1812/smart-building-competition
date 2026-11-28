@@ -19,6 +19,14 @@ SUPPLY_AIR_MIN_K = 285.0
 SUPPLY_AIR_MAX_K = 305.0
 STATIC_PRESSURE_MAX_PA = 2000.0
 MIN_STATIC_PRESSURE_PA = 200.0
+HWS_MAX_DP_BAR = 20.0
+T_SUP_COLD_SAT_MARGIN_K = 3.0
+MIN_DAMPER_FLOOR = 0.10
+ZONE_FLOW_AREA_DIVISOR = 50.0
+VAV_MAX_AIRFLOW_M3S = 2.0
+VAV_MAX_DISCHARGE_K = 308.15
+HEAT_PRESSURE_CAP_NORM = -0.50
+PRECOND_MAX_STEPS = 12
 # Breakeven K of outside-air cooling advantage per Pa of fan static pressure:
 # COP / (fan_eff * rho * cp) = 3.5 / (0.9 * 1.2 * 1006) = 0.00322 K/Pa.
 ECON_K_PER_PA = 0.00322
@@ -69,6 +77,7 @@ class TransferPolicy:
         self.dow_sin_index = field_index.get("dow_sin_000")
         self.dow_cos_index = field_index.get("dow_cos_000")
 
+        self.room_areas_m2: dict[str, float] = {}
         self.room_area_scales = self._compute_room_area_scales()
         self._build_ahu_mapping(field_index)
 
@@ -97,6 +106,7 @@ class TransferPolicy:
         scales: dict[str, float] = {}
         for room_id, coords in room_dict.items():
             area_m2 = len(coords) * CV_AREA_M2
+            self.room_areas_m2[room_id] = float(area_m2)
             scales[room_id] = float(np.clip(area_m2 / 100.0, 0.15, 1.0))
         return scales
 
@@ -136,6 +146,7 @@ class TransferPolicy:
                         "damper_idx": damper_idx,
                         "reheat_idx": reheat_idx,
                         "area_scale": area_scale,
+                        "area_m2": self.room_areas_m2.get(room, 100.0),
                         "damper_full_k": self.cfg.damper_full_k,
                         "reheat_full_k": self.cfg.reheat_full_k,
                     }
@@ -172,7 +183,22 @@ class TransferPolicy:
 
     def reset(self) -> None:
         self.ahu_pressure_norm = [-1.0] * self.n_ahu
+        self.ahu_cool_integral = [0.0] * self.n_ahu
+        self.ahu_t_sup: list[float | None] = [None] * self.n_ahu
+        self.zone_cool_int: dict[str, float] = {}
+        self.zone_heat_int: dict[str, float] = {}
+        self.precond_steps: int = 0
         self.supervisor.reset()
+
+    @staticmethod
+    def _t_sup_to_norm(t_sup: float) -> float:
+        return float(
+            np.clip(
+                2.0 * (t_sup - SUPPLY_AIR_MIN_K) / (SUPPLY_AIR_MAX_K - SUPPLY_AIR_MIN_K) - 1.0,
+                -1.0,
+                1.0,
+            )
+        )
 
     def _denormalize_zone_temp(self, norm_val: float) -> float:
         return float(norm_val) * self.zone_temp_std + self.zone_temp_mean
@@ -257,8 +283,11 @@ class TransferPolicy:
             return frost_floor, 330.0
 
         if mode == SupervisoryMode.PRE_CONDITIONING:
-            # Target comfort window directly since night setpoint sensors still read eco bounds.
-            return self.comfort_temp_window
+            if self.precond_steps < 6:
+                return self.cfg.eco_frost_temp_k, 330.0
+            progress = min(1.0, (self.precond_steps - 5) / float(PRECOND_MAX_STEPS - 5))
+            c_lo, c_hi = self.comfort_temp_window
+            return c_lo - 6.0 * (1.0 - progress), c_hi + 2.5 * (1.0 - progress)
 
         s_lo, s_hi = self._read_zone_sensor_band(obs, zone)
         # Guard against 1-step-stale night eco setpoint sensors at 06:00 workday start.
@@ -317,6 +346,10 @@ class TransferPolicy:
     def get_action(self, obs: np.ndarray) -> dict[str, Any]:
         comfort_now, comfort_soon, num_occ, hour = self._read_schedule_signals(obs)
         mode = self.supervisor.update(comfort_now, comfort_soon, num_occ, hour=hour)
+        if mode == SupervisoryMode.PRE_CONDITIONING:
+            self.precond_steps = min(PRECOND_MAX_STEPS, self.precond_steps + 1)
+        else:
+            self.precond_steps = 0
 
         # Safe default: dampers/reheat/pressures/water_temp at floor (-1), recirc max (1), run cmds off (0).
         continuous = np.full(self.n_continuous, -1.0, dtype=np.float32)
@@ -324,8 +357,10 @@ class TransferPolicy:
             continuous[idx] = 1.0
         discrete = np.zeros(self.n_discrete, dtype=np.int32)
 
+        active_hold_mode = mode in (SupervisoryMode.OCCUPIED, SupervisoryMode.LUNCH_VACANCY)
         all_heat_shortfalls: list[float] = []
         max_heat_global = 0.0
+        max_reheat_flow_ratio = 0.0
 
         for i, ctrl in enumerate(self.ahu_controllers):
             zones = ctrl["zones"]
@@ -333,10 +368,22 @@ class TransferPolicy:
                 continue
 
             oat = self._read_ahu_oat(obs, ctrl)
-            zone_evals: list[tuple[dict[str, Any], float, float]] = []
+            cur_p_pa = max(
+                (self.ahu_pressure_norm[i] + 1.0) * 0.5 * STATIC_PRESSURE_MAX_PA,
+                MIN_STATIC_PRESSURE_PA,
+            )
+            fl_max_cur = VAV_MAX_AIRFLOW_M3S * float(np.sqrt(cur_p_pa / STATIC_PRESSURE_MAX_PA))
+
+            # (zone, t_z, cool_err, heat_err, fc_active, fh_active)
+            zone_evals: list[tuple[dict[str, Any], float, float, float, float, float]] = []
             inside_temps: list[float] = []
+            any_cool_active = False
+            any_heat_active = False
             max_cool = 0.0
             max_heat = 0.0
+            max_fc_active = 0.0
+            max_cool_key = -1.0
+            max_signed_cool_diff = -10.0
             hi_band_ref = self.comfort_temp_window[1]
             lo_band_ref = self.comfort_temp_window[0]
 
@@ -347,48 +394,145 @@ class TransferPolicy:
                 lo_eff, hi_eff = self._effective_zone_band(obs, z, mode, oat=oat)
                 cool_err = max(0.0, t_z - hi_eff)
                 heat_err = max(0.0, lo_eff - t_z)
-                zone_evals.append((z, cool_err, heat_err))
+                max_signed_cool_diff = max(max_signed_cool_diff, t_z - hi_eff)
+
+                vav_id = z["vav_id"]
+                fc = self.zone_cool_int.get(vav_id, 0.0)
+                fh = self.zone_heat_int.get(vav_id, 0.0)
+                if mode in (
+                    SupervisoryMode.UNOCCUPIED_OFF,
+                    SupervisoryMode.HOLIDAY_RELEASE,
+                ):
+                    fc = 0.0
+                    fh = 0.0
+                elif mode == SupervisoryMode.PRE_DEPARTURE_COAST:
+                    # Gentle decay instead of wiping prevents hour-18 comfort spikes.
+                    fc *= 0.75
+                    fh *= 0.75
+                else:
+                    if heat_err > 0.0:
+                        fc = 0.0
+                    elif cool_err > 0.0:
+                        fc = min(fl_max_cur, fc + 0.025 * cool_err)
+                    elif active_hold_mode and t_z < hi_eff - 0.35:
+                        fc = max(0.0, fc - 0.05 * ((hi_eff - 0.35) - t_z))
+                    elif not active_hold_mode:
+                        fc *= 0.5
+
+                    if cool_err > 0.0:
+                        fh = 0.0
+                    elif heat_err > 0.0:
+                        fh = min(fl_max_cur * self.cfg.max_heat_damper, fh + 0.025 * heat_err)
+                    elif active_hold_mode and t_z > lo_eff:
+                        fh = max(0.0, fh - 0.12 * (t_z - lo_eff))
+                        if t_z > lo_eff + 0.8:
+                            fh *= 0.5
+                    elif not active_hold_mode:
+                        fh *= 0.5
+
+                self.zone_cool_int[vav_id] = fc
+                self.zone_heat_int[vav_id] = fh
+
+                is_coast = mode == SupervisoryMode.PRE_DEPARTURE_COAST
+                fc_active = fc if ((active_hold_mode and t_z > lo_eff + 0.8) or is_coast) else 0.0
+                fh_active = fh if ((active_hold_mode and t_z < hi_eff - 0.8) or is_coast) else 0.0
+                if cool_err > 0.0 or fc_active > 0.015:
+                    any_cool_active = True
+                if heat_err > 0.0 or fh_active > 0.015:
+                    any_heat_active = True
+
+                zone_evals.append((z, t_z, cool_err, heat_err, fc_active, fh_active))
                 inside_temps.append(t_z)
                 all_heat_shortfalls.append(heat_err)
-                if cool_err > max_cool:
-                    max_cool = cool_err
+                max_cool = max(max_cool, cool_err)
+                max_heat = max(max_heat, heat_err)
+                max_fc_active = max(max_fc_active, fc_active)
+                cool_key = cool_err + 0.5 * fc_active
+                if cool_key > max_cool_key and (cool_err > 0.0 or fc_active > 0.015):
+                    max_cool_key = cool_key
                     hi_band_ref = hi_eff
                     lo_band_ref = lo_eff
-                if heat_err > max_heat:
-                    max_heat = heat_err
 
-            if max_cool == 0.0 and max_heat == 0.0:
+            if not any_cool_active and not any_heat_active:
                 self.ahu_pressure_norm[i] = max(-1.0, self.ahu_pressure_norm[i] - self.cfg.p_step_down)
+                if mode in (SupervisoryMode.UNOCCUPIED_OFF, SupervisoryMode.HOLIDAY_RELEASE):
+                    self.ahu_cool_integral[i] = 0.0
+                else:
+                    self.ahu_cool_integral[i] *= 0.90
+                self.ahu_t_sup[i] = None
                 if 0 <= ctrl["run_discrete_idx"] < self.n_discrete:
                     discrete[ctrl["run_discrete_idx"]] = 0
                 continue
 
-            damper_positions: list[tuple[float, float]] = []
-            if max_cool > 0.0:
+            cool_dominates = any_cool_active and (
+                (not any_heat_active) or (max_cool > 0.0 and max_cool >= 0.8 * max_heat)
+            )
+            if cool_dominates:
                 if 0 <= ctrl["run_discrete_idx"] < self.n_discrete:
                     discrete[ctrl["run_discrete_idx"]] = 1
-                # Cooling AHU stays in cooling; cold zones on same AHU use VAV reheat at min damper.
-                t_sup = float(
-                    np.clip(
-                        hi_band_ref - self.cfg.cool_gain * max_cool,
-                        SUPPLY_AIR_MIN_K,
-                        hi_band_ref - 0.8,
-                    )
+
+                # Smooth PI + anti-windup + non-economizer cold-T_sup priority for hot climates.
+                t_sup_hi = hi_band_ref - 0.8
+                max_drop = max(0.0, t_sup_hi - SUPPLY_AIR_MIN_K)
+                hot_oat_cool = (oat is not None) and (oat > hi_band_ref)
+                pi_err = max_cool
+                if hot_oat_cool and max_signed_cool_diff >= -0.35:
+                    pi_err = max(max_cool, 0.35 * min(1.0, max_fc_active / 0.25))
+
+                p_drop = self.cfg.cool_gain * max_cool
+                if max_signed_cool_diff < -0.35 and max_cool == 0.0:
+                    self.ahu_cool_integral[i] = max(0.0, self.ahu_cool_integral[i] - 0.15)
+                elif pi_err > 0.0:
+                    if p_drop + self.ahu_cool_integral[i] < max_drop:
+                        self.ahu_cool_integral[i] = min(
+                            max_drop, self.ahu_cool_integral[i] + self.cfg.ki_ahu * pi_err
+                        )
+                    else:
+                        self.ahu_cool_integral[i] = min(self.ahu_cool_integral[i], max_drop)
+
+                t_sup_target = float(
+                    np.clip(t_sup_hi - p_drop - self.ahu_cool_integral[i], SUPPLY_AIR_MIN_K, t_sup_hi)
                 )
-                u = float(
-                    np.clip(
-                        2.0 * (t_sup - SUPPLY_AIR_MIN_K) / (SUPPLY_AIR_MAX_K - SUPPLY_AIR_MIN_K) - 1.0,
-                        -1.0,
-                        1.0,
-                    )
-                )
-                for z, cool_err, heat_err in zone_evals:
-                    if cool_err > 0.0:
-                        damper = min(1.0, cool_err / z["damper_full_k"])
+                if self.ahu_t_sup[i] is not None:
+                    alpha = float(np.clip(self.cfg.kp_ahu, 0.1, 1.0))
+                    t_sup = self.ahu_t_sup[i] + alpha * (t_sup_target - self.ahu_t_sup[i])
+                else:
+                    t_sup = t_sup_target
+                t_sup = float(np.clip(t_sup, SUPPLY_AIR_MIN_K, t_sup_hi))
+                self.ahu_t_sup[i] = t_sup
+                u = self._t_sup_to_norm(t_sup)
+
+                cool_damper_positions: list[tuple[float, float]] = []
+                mixed_reheat_errs: list[float] = []
+                for z, t_z, cool_err, heat_err, fc_act, fh_act in zone_evals:
+                    if cool_err > 0.0 or fc_act > 0.015:
+                        dt_air = max(t_z - t_sup, 2.5)
+                        flow_p = (z["area_m2"] / ZONE_FLOW_AREA_DIVISOR) * (0.65 * cool_err / dt_air)
+                        flow_req = flow_p + fc_act
+                        damper = float(np.clip(flow_req / fl_max_cur, 0.0, 1.0))
                         reheat = 0.0
-                    elif heat_err > 0.0:
+                        cool_damper_positions.append((damper, cool_err))
+                    elif heat_err > 0.0 or fh_act > 0.015:
                         damper = 0.0
-                        reheat = min(1.0, heat_err / z["reheat_full_k"])
+                        if (
+                            oat is not None
+                            and oat > self.comfort_temp_window[1]
+                            and heat_err < self.cfg.hws_hyst_k
+                        ):
+                            reheat = 0.0
+                        else:
+                            reheat = float(
+                                np.clip(
+                                    max(
+                                        heat_err / z["reheat_full_k"],
+                                        fh_act / max(1e-6, MIN_DAMPER_FLOOR * fl_max_cur),
+                                    ),
+                                    0.0,
+                                    1.0,
+                                )
+                            )
+                            if z["reheat_idx"] is not None and (2.0 * reheat - 1.0) > -0.99:
+                                mixed_reheat_errs.append(heat_err)
                     else:
                         damper = 0.0
                         reheat = 0.0
@@ -396,28 +540,88 @@ class TransferPolicy:
                         continuous[z["damper_idx"]] = 2.0 * damper - 1.0
                     if z["reheat_idx"] is not None:
                         continuous[z["reheat_idx"]] = 2.0 * reheat - 1.0
-                    damper_positions.append((damper, max(cool_err, heat_err)))
+
+                # 200 Pa T&R Cascade: drive T_sup cold before escalating static pressure.
+                inside_mean = float(np.mean(inside_temps)) if inside_temps else hi_band_ref
+                econ_active = (oat is not None) and ((inside_mean - oat) > cur_p_pa * ECON_K_PER_PA)
+                t_sup_cold_sat = t_sup <= (SUPPLY_AIR_MIN_K + T_SUP_COLD_SAT_MARGIN_K)
+                damper_starving = any(
+                    d >= self.cfg.damper_starve_thresh and err > 0.4 for d, err in cool_damper_positions
+                )
+                extreme_overheat = max_cool > 2.5 and t_sup <= (SUPPLY_AIR_MIN_K + 4.0)
+                escalate_p = (t_sup_cold_sat or econ_active) and (damper_starving or extreme_overheat)
+                if max_heat > 0.0 and max_cool <= 2.0:
+                    escalate_p = False
+
+                p_norm = self.ahu_pressure_norm[i]
+                if escalate_p:
+                    p_norm = min(1.0, p_norm + self.cfg.p_step_up)
+                else:
+                    p_norm = max(-1.0, p_norm - self.cfg.p_step_down)
+                self.ahu_pressure_norm[i] = p_norm
+
+                if mixed_reheat_errs:
+                    new_p_pa = max(
+                        (p_norm + 1.0) * 0.5 * STATIC_PRESSURE_MAX_PA,
+                        MIN_STATIC_PRESSURE_PA,
+                    )
+                    max_reheat_flow_ratio = max(
+                        max_reheat_flow_ratio,
+                        MIN_DAMPER_FLOOR * float(np.sqrt(new_p_pa / MIN_STATIC_PRESSURE_PA)),
+                    )
+                    max_heat_global = max(max_heat_global, max(mixed_reheat_errs))
+
+                continuous[ctrl["temp_idx"]] = u
+                if ctrl["pressure_idx"] is not None:
+                    continuous[ctrl["pressure_idx"]] = p_norm
+                if ctrl["recirc_idx"] is not None:
+                    continuous[ctrl["recirc_idx"]] = self._economizer_recirculation(
+                        obs, ctrl, inside_temps, u, p_norm, lo_band_ref
+                    )
             else:
-                # Heating-only AHU: align turn-on with HWS reheat threshold so AHU never blows unheated OA while HWS is OFF.
+                self.ahu_cool_integral[i] = 0.0
+                self.ahu_t_sup[i] = None
+                hot_oat = (oat is not None) and (oat > self.comfort_temp_window[1])
+                if hot_oat and max_heat < self.cfg.hws_hyst_k:
+                    # Mild cold dip in hot ambient: let envelope heat gain warm the zone without boiler/OA blast.
+                    self.ahu_pressure_norm[i] = max(-1.0, self.ahu_pressure_norm[i] - self.cfg.p_step_down)
+                    if 0 <= ctrl["run_discrete_idx"] < self.n_discrete:
+                        discrete[ctrl["run_discrete_idx"]] = 0
+                    continue
+
+                t_mixed_est = (
+                    (0.7 * float(np.mean(inside_temps)) + 0.3 * float(oat))
+                    if (oat is not None and inside_temps)
+                    else None
+                )
+
+                # Flow-domain heating demand & Dual-Max reheat valve alignment (+ free mixed-air cooling for warm outliers).
                 heating_cmds: list[tuple[dict[str, Any], float, float, float]] = []
                 max_ahu_reheat_norm = -1.0
-                for z, _, heat_err in zone_evals:
-                    if heat_err > 0.0:
-                        reheat = min(1.0, heat_err / z["reheat_full_k"])
-                        if self.cfg.max_heat_damper > 0.0 and (
-                            reheat >= self.cfg.reheat_expand_thresh or heat_err > 1.5
-                        ):
-                            excess = max(
-                                heat_err - self.cfg.reheat_expand_thresh * z["reheat_full_k"],
-                                heat_err - 1.5,
-                                0.0,
-                            )
-                            damper = min(
-                                self.cfg.max_heat_damper,
-                                excess / max(1.0, 0.5 * z["damper_full_k"]),
-                            )
+                heat_damper_positions: list[tuple[float, float]] = []
+                for z, t_z, cool_err, heat_err, _, fh_act in zone_evals:
+                    if heat_err > 0.0 or fh_act > 0.015:
+                        dt_heat = max(VAV_MAX_DISCHARGE_K - t_z, 4.0)
+                        flow_p = (z["area_m2"] / ZONE_FLOW_AREA_DIVISOR) * (0.65 * heat_err / dt_heat)
+                        flow_req = flow_p + fh_act
+                        d_raw = flow_req / fl_max_cur
+                        damper = float(np.clip(d_raw, 0.0, self.cfg.max_heat_damper))
+                        if d_raw >= MIN_DAMPER_FLOOR or heat_err >= 0.4:
+                            reheat = 1.0
                         else:
-                            damper = 0.0
+                            reheat = float(
+                                np.clip(
+                                    max(d_raw / MIN_DAMPER_FLOOR, heat_err / z["reheat_full_k"]),
+                                    0.0,
+                                    1.0,
+                                )
+                            )
+                        heat_damper_positions.append((damper, heat_err))
+                    elif cool_err > 0.0 and t_mixed_est is not None and t_mixed_est < t_z - 1.0:
+                        dt_free = max(t_z - t_mixed_est, 2.5)
+                        flow_free = (z["area_m2"] / ZONE_FLOW_AREA_DIVISOR) * (0.65 * cool_err / dt_free)
+                        damper = float(np.clip(flow_free / fl_max_cur, 0.0, 1.0))
+                        reheat = 0.0
                     else:
                         damper = 0.0
                         reheat = 0.0
@@ -437,37 +641,44 @@ class TransferPolicy:
                 if 0 <= ctrl["run_discrete_idx"] < self.n_discrete:
                     discrete[ctrl["run_discrete_idx"]] = 1
 
-                # Heating-only AHU: Chiller OFF (u=1.0 -> 305 K), max recirculation, Dual-Max VAV.
+                # Heating-only AHU: chiller OFF in cold/mild ambient, capped supply temp in hot OAT to avoid desert ping-pong.
                 u = 1.0
-                for z, damper, reheat_norm, heat_err in heating_cmds:
+                if hot_oat and inside_temps:
+                    t_mixed_est = 0.7 * float(np.mean(inside_temps)) + 0.3 * float(oat)
+                    if (
+                        t_mixed_est > self.comfort_temp_window[1] - 0.5
+                        and max(inside_temps) > self.comfort_temp_window[0] + 1.0
+                    ):
+                        u = self._t_sup_to_norm(self.comfort_temp_window[1] - 0.5)
+
+                # Capped Heating T&R: hold 200 Pa unless a zone is genuinely starving, capped at 500 Pa.
+                heat_starving = any(d >= 0.90 and err > 1.0 for d, err in heat_damper_positions)
+                if heat_starving:
+                    p_norm = min(HEAT_PRESSURE_CAP_NORM, self.ahu_pressure_norm[i] + self.cfg.p_step_up)
+                else:
+                    p_norm = max(-1.0, self.ahu_pressure_norm[i] - self.cfg.p_step_down)
+                self.ahu_pressure_norm[i] = p_norm
+                new_p_pa = max(
+                    (p_norm + 1.0) * 0.5 * STATIC_PRESSURE_MAX_PA,
+                    MIN_STATIC_PRESSURE_PA,
+                )
+
+                for z, damper, reheat_norm, _ in heating_cmds:
                     if z["damper_idx"] is not None:
                         continuous[z["damper_idx"]] = 2.0 * damper - 1.0
                     if z["reheat_idx"] is not None:
                         continuous[z["reheat_idx"]] = reheat_norm
-                    damper_positions.append((damper, heat_err))
+                        if reheat_norm > -0.99:
+                            eff_d = max(MIN_DAMPER_FLOOR, damper)
+                            max_reheat_flow_ratio = max(
+                                max_reheat_flow_ratio,
+                                eff_d * float(np.sqrt(new_p_pa / MIN_STATIC_PRESSURE_PA)),
+                            )
 
-            continuous[ctrl["temp_idx"]] = u
-
-            # Trim-and-Respond starting from the 200 Pa static pressure floor (-1.0).
-            starving = any(
-                (d >= self.cfg.damper_starve_thresh and err > 0.4) or err > 2.5
-                for d, err in damper_positions
-            )
-            p_norm = self.ahu_pressure_norm[i]
-            if starving:
-                p_norm = min(1.0, p_norm + self.cfg.p_step_up)
-            else:
-                p_norm = max(-1.0, p_norm - self.cfg.p_step_down)
-            self.ahu_pressure_norm[i] = p_norm
-            if ctrl["pressure_idx"] is not None:
-                continuous[ctrl["pressure_idx"]] = p_norm
-
-            if ctrl["recirc_idx"] is not None:
-                if max_cool > 0.0:
-                    continuous[ctrl["recirc_idx"]] = self._economizer_recirculation(
-                        obs, ctrl, inside_temps, u, p_norm, lo_band_ref
-                    )
-                else:
+                continuous[ctrl["temp_idx"]] = u
+                if ctrl["pressure_idx"] is not None:
+                    continuous[ctrl["pressure_idx"]] = p_norm
+                if ctrl["recirc_idx"] is not None:
                     continuous[ctrl["recirc_idx"]] = 1.0
 
         # Keep HWS OFF and lock water_temp = -1.0 (310 K) when no VAV requests reheat.
@@ -476,7 +687,8 @@ class TransferPolicy:
             if 0 <= self.water_discrete_idx < self.n_discrete:
                 discrete[self.water_discrete_idx] = 1
             if self.water_pressure_idx is not None:
-                continuous[self.water_pressure_idx] = 1.0
+                dp_bar = float(np.clip(0.8 + 8.5 * (max_reheat_flow_ratio ** 2), 0.8, 16.0))
+                continuous[self.water_pressure_idx] = np.float32(2.0 * (dp_bar / HWS_MAX_DP_BAR) - 1.0)
             if self.water_temp_idx is not None:
                 mean_sf = float(np.mean(all_heat_shortfalls)) if all_heat_shortfalls else 0.0
                 max_reheat_01 = 0.5 * (max_reheat + 1.0)
@@ -485,7 +697,7 @@ class TransferPolicy:
                         max(
                             mean_sf / 3.0,
                             max_reheat_01 * self.cfg.hws_min_frac,
-                            1.0 if max_heat_global > 2.0 else 0.0,
+                            1.0 if max_heat_global > 1.5 else 0.0,
                         ),
                         0.0,
                         1.0,
@@ -497,6 +709,8 @@ class TransferPolicy:
                 discrete[self.water_discrete_idx] = 0
             if self.water_temp_idx is not None:
                 continuous[self.water_temp_idx] = -1.0
+            if self.water_pressure_idx is not None:
+                continuous[self.water_pressure_idx] = -1.0
 
         np.clip(continuous, -1.0, 1.0, out=continuous)
         return {"continuous_action": continuous, "discrete_action": discrete}

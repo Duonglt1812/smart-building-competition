@@ -145,7 +145,12 @@ def test_zone_area_scales_and_small_zone_boost() -> None:
     assert not np.allclose(a_zero["continuous_action"], a_def["continuous_action"])
     d_small = 0.5 * (float(a_def["continuous_action"][z_small["damper_idx"]]) + 1.0)
     d_large = 0.5 * (float(a_def["continuous_action"][z_large["damper_idx"]]) + 1.0)
-    assert d_small >= d_large > 0.30, f"Small zone starved: d_small={d_small}, d_large={d_large}"
+    assert d_small <= d_large, f"Small room overshoot risk: d_small={d_small}, d_large={d_large}"
+    spec_small = d_small / z_small["area_m2"]
+    spec_large = d_large / z_large["area_m2"]
+    assert spec_small >= 0.8 * spec_large and spec_small > 0.0, (
+        f"Small zone starved per m2: spec_small={spec_small:.5f}, spec_large={spec_large:.5f}"
+    )
 
 
 def test_oat_aware_night_setback_floor() -> None:
@@ -241,6 +246,23 @@ def test_mixed_cooling_heating_no_pingpong() -> None:
     assert cont[z_cold["damper_idx"]] == -1.0
     assert cont[z_cold["reheat_idx"]] > -1.0
 
+    # Cold winter arbitration: a slight warm outlier (+0.15 K) must NOT starve a freezing perimeter zone (-5 K)!
+    p_winter = TransferPolicy(meta, spec)
+    obs_win = obs_mix.copy()
+    for c in p_winter.ahu_controllers:
+        obs_win[c["oat_idx"]] = 250.0
+        for z in c["zones"]:
+            obs_win[z["heat_sp_idx"]] = 294.0
+            obs_win[z["cool_sp_idx"]] = 297.0
+            obs_win[z["temp_obs_idx"]] = (294.8 - p_winter.zone_temp_mean) / p_winter.zone_temp_std
+    obs_win[z_hot["temp_obs_idx"]] = (296.85 - p_winter.zone_temp_mean) / p_winter.zone_temp_std
+    obs_win[z_cold["temp_obs_idx"]] = (289.0 - p_winter.zone_temp_mean) / p_winter.zone_temp_std
+    act_win = validate_action(p_winter.get_action(obs_win), spec)
+    cw = act_win["continuous_action"]
+    assert cw[z_cold["reheat_idx"]] > 0.9, "Cold perimeter zone starved of reheat"
+    assert cw[z_cold["damper_idx"]] > -0.9, f"Warm outlier hijacked winter heating AHU damper={cw[z_cold['damper_idx']]}"
+    assert cw[z_hot["damper_idx"]] > -1.0 and cw[z_hot["reheat_idx"]] == -1.0
+
 
 def test_transfer_policy_on_real_env() -> None:
     _, meta, spec, obs = _load_scenario_policy("building_train_1", "fairbanks_1")
@@ -274,6 +296,146 @@ def test_transfer_policy_on_real_env() -> None:
     assert ms_per_step < 1.5, f"Latency too high: {ms_per_step:.3f} ms/step"
 
 
+def test_cooling_pi_anti_windup_and_decay() -> None:
+    _, meta, spec, obs = _load_scenario_policy("building_train_1", "singapore_8")
+    policy = TransferPolicy(meta, spec)
+    ahu0 = policy.ahu_controllers[0]
+    z0 = ahu0["zones"][0]
+
+    obs_warm = obs.copy()
+    obs_warm[policy.idx_comfort_now] = 1.0
+    obs_warm[policy.idx_num_occupants] = 10.0
+    for c in policy.ahu_controllers:
+        obs_warm[c["oat_idx"]] = 305.0
+        for z in c["zones"]:
+            obs_warm[z["heat_sp_idx"]] = 294.0
+            obs_warm[z["cool_sp_idx"]] = 297.0
+            obs_warm[z["temp_obs_idx"]] = (295.5 - policy.zone_temp_mean) / policy.zone_temp_std
+    # +0.6 K above hi_eff (296.85 K)
+    obs_warm[z0["temp_obs_idx"]] = (297.45 - policy.zone_temp_mean) / policy.zone_temp_std
+
+    u_hist = []
+    for _ in range(40):
+        act = validate_action(policy.get_action(obs_warm), spec)
+        u_hist.append(float(act["continuous_action"][ahu0["temp_idx"]]))
+
+    assert u_hist[-1] < u_hist[0], f"PI did not drive T_sup down: {u_hist[0]} -> {u_hist[-1]}"
+    assert u_hist[-1] <= -0.99, f"Expected T_sup saturation near 285 K (-1.0), got {u_hist[-1]}"
+    max_drop = (296.85 - 0.8) - 285.0
+    assert policy.ahu_cool_integral[0] <= max_drop + 1e-6, (
+        f"Integral windup past saturation: {policy.ahu_cool_integral[0]} > {max_drop}"
+    )
+
+    # Deadband coast should smoothly decay integral without wiping it in a single step
+    obs_ok = obs_warm.copy()
+    obs_ok[z0["temp_obs_idx"]] = (295.5 - policy.zone_temp_mean) / policy.zone_temp_std
+    prev_int = policy.ahu_cool_integral[0]
+    validate_action(policy.get_action(obs_ok), spec)
+    assert 0.0 < policy.ahu_cool_integral[0] < prev_int
+
+
+def test_cooling_tr_holds_200pa_until_tsup_cold_saturated() -> None:
+    _, meta, spec, obs = _load_scenario_policy("building_train_1", "phoenix_5")
+    policy = TransferPolicy(meta, spec)
+    # Pick AHU housing the largest zone so damper saturates >= damper_starve_thresh on +1.8 K overheat.
+    ahu_target = max(policy.ahu_controllers, key=lambda c: max(z["area_m2"] for z in c["zones"]))
+    z_big = max(ahu_target["zones"], key=lambda z: z["area_m2"])
+
+    obs_cool = obs.copy()
+    obs_cool[policy.idx_comfort_now] = 1.0
+    obs_cool[policy.idx_num_occupants] = 10.0
+    for c in policy.ahu_controllers:
+        obs_cool[c["oat_idx"]] = 308.0
+        for z in c["zones"]:
+            obs_cool[z["heat_sp_idx"]] = 294.0
+            obs_cool[z["cool_sp_idx"]] = 297.0
+            obs_cool[z["temp_obs_idx"]] = (295.5 - policy.zone_temp_mean) / policy.zone_temp_std
+
+    # max_cool = +1.8 K above hi_eff (296.65 K) -> big room damper >= 0.85, but initial t_sup ~ 290.45 K > 288 K -> hold 200 Pa
+    obs_cool[z_big["temp_obs_idx"]] = (298.45 - policy.zone_temp_mean) / policy.zone_temp_std
+    act1 = validate_action(policy.get_action(obs_cool), spec)
+    assert act1["continuous_action"][ahu_target["pressure_idx"]] == -1.0, (
+        f"Escalated static pressure before T_sup saturated cold: p={act1['continuous_action'][ahu_target['pressure_idx']]}"
+    )
+
+    # Continue persistent overheat until PI saturates T_sup <= 288 K -> then T&R escalates static pressure
+    for _ in range(25):
+        act_late = validate_action(policy.get_action(obs_cool), spec)
+    assert act_late["continuous_action"][ahu_target["pressure_idx"]] > -0.9, (
+        f"Expected T&R pressure escalation after T_sup hit cold floor, got {act_late['continuous_action'][ahu_target['pressure_idx']]}"
+    )
+
+
+def test_hot_oat_anti_pingpong() -> None:
+    _, meta, spec, obs = _load_scenario_policy("building_train_1", "phoenix_5")
+    policy = TransferPolicy(meta, spec)
+    ahu0 = policy.ahu_controllers[0]
+    z_cold, z_warm = ahu0["zones"][0], ahu0["zones"][1]
+
+    obs_desert = obs.copy()
+    obs_desert[policy.idx_comfort_now] = 1.0
+    obs_desert[policy.idx_num_occupants] = 10.0
+    for c in policy.ahu_controllers:
+        obs_desert[c["oat_idx"]] = 312.0
+        for z in c["zones"]:
+            obs_desert[z["heat_sp_idx"]] = 294.0
+            obs_desert[z["cool_sp_idx"]] = 297.0
+            obs_desert[z["temp_obs_idx"]] = (296.0 - policy.zone_temp_mean) / policy.zone_temp_std
+
+    # Minor cold dip (< hws_hyst_k) in desert heat -> AHU stays OFF instead of blasting 302 K air
+    obs_minor = obs_desert.copy()
+    obs_minor[z_cold["temp_obs_idx"]] = (294.05 - policy.zone_temp_mean) / policy.zone_temp_std
+    act_minor = validate_action(policy.get_action(obs_minor), spec)
+    assert act_minor["discrete_action"][ahu0["run_discrete_idx"]] == 0
+
+    # Deeper cold dip (293.0 K) while other zones are warm (296.0 K) -> cap t_sup near 296.5 K (u < 0.25)
+    obs_deep = obs_desert.copy()
+    obs_deep[z_cold["temp_obs_idx"]] = (293.0 - policy.zone_temp_mean) / policy.zone_temp_std
+    act_deep = validate_action(policy.get_action(obs_deep), spec)
+    assert act_deep["discrete_action"][ahu0["run_discrete_idx"]] == 1
+    assert act_deep["continuous_action"][ahu0["temp_idx"]] < 0.25, (
+        f"Desert AHU snapped to 305 K (u={act_deep['continuous_action'][ahu0['temp_idx']]})"
+    )
+
+
+def test_heating_200pa_lock_and_hws_dp_reset() -> None:
+    _, meta, spec, obs = _load_scenario_policy("building_train_1", "fairbanks_1")
+    policy = TransferPolicy(meta, spec)
+    ahu_big = max(policy.ahu_controllers, key=lambda c: max(z["area_m2"] for z in c["zones"]))
+    z_big = max(ahu_big["zones"], key=lambda z: z["area_m2"])
+
+    obs_base = obs.copy()
+    obs_base[policy.idx_comfort_now] = 1.0
+    obs_base[policy.idx_num_occupants] = 10.0
+    for c in policy.ahu_controllers:
+        obs_base[c["oat_idx"]] = 245.0
+        for z in c["zones"]:
+            obs_base[z["heat_sp_idx"]] = 294.0
+            obs_base[z["cool_sp_idx"]] = 297.0
+            obs_base[z["temp_obs_idx"]] = (293.5 - policy.zone_temp_mean) / policy.zone_temp_std
+
+    # Moderate cold (293.5 K): stays at 200 Pa (-1.0) with low HWS pump dp (< -0.5)
+    act_mod = validate_action(policy.get_action(obs_base), spec)
+    assert act_mod["continuous_action"][ahu_big["pressure_idx"]] == -1.0
+    assert act_mod["discrete_action"][policy.water_discrete_idx] == 1
+    assert act_mod["continuous_action"][policy.water_pressure_idx] < -0.5
+
+    # Severe cold (288.0 K) across 15 steps: large hall opens damper > 0.50, pressure NEVER exceeds 500 Pa cap (-0.50)
+    obs_cold = obs_base.copy()
+    for c in policy.ahu_controllers:
+        for z in c["zones"]:
+            obs_cold[z["temp_obs_idx"]] = (288.0 - policy.zone_temp_mean) / policy.zone_temp_std
+    for _ in range(15):
+        act = validate_action(policy.get_action(obs_cold), spec)
+    cont = act["continuous_action"]
+    assert cont[ahu_big["pressure_idx"]] <= -0.49, (
+        f"Heating exceeded 500 Pa cap: {cont[ahu_big['pressure_idx']]}"
+    )
+    damper = 0.5 * (float(cont[z_big["damper_idx"]]) + 1.0)
+    assert damper > 0.50, f"Expected area-scaled heating damper > 0.50 for large hall, got {damper}"
+    assert act["discrete_action"][policy.water_discrete_idx] == 1
+
+
 if __name__ == "__main__":
     test_policy_config_roundtrip()
     test_supervisory_state_machine()
@@ -284,4 +446,8 @@ if __name__ == "__main__":
     test_stale_0600_sensor_and_economizer_and_hws_lock()
     test_mixed_cooling_heating_no_pingpong()
     test_transfer_policy_on_real_env()
+    test_cooling_pi_anti_windup_and_decay()
+    test_cooling_tr_holds_200pa_until_tsup_cold_saturated()
+    test_hot_oat_anti_pingpong()
+    test_heating_200pa_lock_and_hws_dp_reset()
     print("ALL TESTS PASSED!")
