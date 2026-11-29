@@ -436,6 +436,185 @@ def test_heating_200pa_lock_and_hws_dp_reset() -> None:
     assert act["discrete_action"][policy.water_discrete_idx] == 1
 
 
+def test_dual_max_3tier_sequence_and_308k_dp_match() -> None:
+    _, meta, spec, obs = _load_scenario_policy("building_train_1", "fairbanks_1")
+    policy = TransferPolicy(meta, spec)
+    ahu_big = max(policy.ahu_controllers, key=lambda c: max(z["area_m2"] for z in c["zones"]))
+    z_big = max(ahu_big["zones"], key=lambda z: z["area_m2"])
+    z_med = sorted(ahu_big["zones"], key=lambda z: z["area_m2"])[0]
+
+    def _make_obs(oat_k: float, t_map: dict[str, float]):
+        o = obs.copy()
+        o[policy.idx_comfort_now] = 1.0
+        o[policy.idx_num_occupants] = 10.0
+        for c in policy.ahu_controllers:
+            o[c["oat_idx"]] = oat_k
+            for z in c["zones"]:
+                o[z["heat_sp_idx"]] = 294.0
+                o[z["cool_sp_idx"]] = 297.0
+                t = t_map.get(z["vav_id"], 295.0)
+                o[z["temp_obs_idx"]] = (t - policy.zone_temp_mean) / policy.zone_temp_std
+        return o
+
+    # Tier 1: small heat_err (0.20 K -> z=294.10) opens reheat at min damper (-1.0)
+    t1_map = {z_med["vav_id"]: 294.10}
+    act1 = validate_action(policy.get_action(_make_obs(265.0, t1_map)), spec)
+    c1 = act1["continuous_action"]
+    assert c1[z_med["damper_idx"]] == -1.0, f"Tier 1 opened damper early: {c1[z_med['damper_idx']]}"
+    assert c1[z_med["reheat_idx"]] > -1.0
+
+    # Tier 2: moderate cold shortfall (1.3 K -> z=293.0) locks reheat=1.0, expands damper at 200 Pa
+    p2 = TransferPolicy(meta, spec)
+    t2_map = {z_big["vav_id"]: 293.0}
+    act2 = validate_action(p2.get_action(_make_obs(250.0, t2_map)), spec)
+    c2 = act2["continuous_action"]
+    assert c2[z_big["reheat_idx"]] == 1.0
+    assert c2[z_big["damper_idx"]] > -0.4
+    assert c2[ahu_big["pressure_idx"]] == -1.0
+
+    # Tier 3: persistent severe cold (288.0 K) escalates static pressure > -1.0 capped at 500 Pa (-0.50)
+    t3_map = {z["vav_id"]: 288.0 for c in p2.ahu_controllers for z in c["zones"]}
+    for _ in range(15):
+        act3 = validate_action(p2.get_action(_make_obs(240.0, t3_map)), spec)
+    p_cold = float(act3["continuous_action"][ahu_big["pressure_idx"]])
+    assert -0.95 < p_cold <= -0.49, f"Expected Tier 3 T&R between (-0.95, -0.49], got {p_cold}"
+
+    # Analytical 308.15 K dp_bar: identical shortfall at mild OAT=278 K needs strictly lower pump dp than arctic OAT=235 K
+    p_mild = TransferPolicy(meta, spec)
+    p_arctic = TransferPolicy(meta, spec)
+    a_mild = validate_action(p_mild.get_action(_make_obs(278.0, t2_map)), spec)
+    a_arctic = validate_action(p_arctic.get_action(_make_obs(235.0, t2_map)), spec)
+    assert a_mild["continuous_action"][p_mild.water_pressure_idx] < a_arctic["continuous_action"][p_arctic.water_pressure_idx]
+
+
+def test_occupied_ahu_off_cycling_and_anti_flicker() -> None:
+    _, meta, spec, obs = _load_scenario_policy("building_train_1", "atlanta_2")
+    policy = TransferPolicy(meta, spec)
+    ahu0 = policy.ahu_controllers[0]
+    z0 = ahu0["zones"][0]
+
+    def _occ_obs(t_z0: float, t_rest: float = 295.5, oat_k: float = 292.0):
+        o = obs.copy()
+        o[policy.idx_comfort_now] = 1.0
+        o[policy.idx_num_occupants] = 10.0
+        for c in policy.ahu_controllers:
+            o[c["oat_idx"]] = oat_k
+            for z in c["zones"]:
+                o[z["heat_sp_idx"]] = 294.0
+                o[z["cool_sp_idx"]] = 297.0
+                t = t_z0 if z is z0 else t_rest
+                o[z["temp_obs_idx"]] = (t - policy.zone_temp_mean) / policy.zone_temp_std
+        return o
+
+    # Step 1: zone warm (297.2 K) -> turns ON cleanly
+    a1 = validate_action(policy.get_action(_occ_obs(297.2)), spec)
+    assert a1["discrete_action"][ahu0["run_discrete_idx"]] == 1
+
+    # Step 2: settles to 296.50 K (0.50 K >= 0.45 K enter margin) -> MIN_ON_STEPS=2 holds AHU ON
+    a2 = validate_action(policy.get_action(_occ_obs(296.50)), spec)
+    assert a2["discrete_action"][ahu0["run_discrete_idx"]] == 1
+
+    # Step 3: deadband coast enters occupied coast OFF
+    a3 = validate_action(policy.get_action(_occ_obs(296.50)), spec)
+    assert a3["discrete_action"][ahu0["run_discrete_idx"]] == 0
+    assert policy.ahu_coasting[0] is True
+
+    # Step 4: drifts to 296.70 K (0.30 K > 0.25 K wake margin) -> stays OFF cleanly
+    a4 = validate_action(policy.get_action(_occ_obs(296.70)), spec)
+    assert a4["discrete_action"][ahu0["run_discrete_idx"]] == 0
+
+    # Step 5: drifts to 296.80 K (0.20 K <= 0.25 K wake margin) -> wakes up cleanly
+    a5 = validate_action(policy.get_action(_occ_obs(296.80)), spec)
+    assert a5["discrete_action"][ahu0["run_discrete_idx"]] == 1
+    assert policy.ahu_coasting[0] is False
+
+    # MIN_OFF_STEPS guard vs raw comfort boundary override
+    p_urg = TransferPolicy(meta, spec)
+    validate_action(p_urg.get_action(_occ_obs(297.2)), spec)
+    validate_action(p_urg.get_action(_occ_obs(296.50)), spec)
+    a_off = validate_action(p_urg.get_action(_occ_obs(296.50)), spec)
+    assert a_off["discrete_action"][ahu0["run_discrete_idx"]] == 0
+    # Step 1 OFF at 296.80 K (still < 297.0 K) -> MIN_OFF_STEPS=2 holds OFF
+    a_min_off = validate_action(p_urg.get_action(_occ_obs(296.80)), spec)
+    assert a_min_off["discrete_action"][ahu0["run_discrete_idx"]] == 0
+    # Crossing raw comfort (297.05 K >= 297.0 K) wakes immediately
+    p_urg2 = TransferPolicy(meta, spec)
+    validate_action(p_urg2.get_action(_occ_obs(297.2)), spec)
+    validate_action(p_urg2.get_action(_occ_obs(296.50)), spec)
+    assert validate_action(p_urg2.get_action(_occ_obs(296.50)), spec)["discrete_action"][ahu0["run_discrete_idx"]] == 0
+    a_urg = validate_action(p_urg2.get_action(_occ_obs(297.05)), spec)
+    assert a_urg["discrete_action"][ahu0["run_discrete_idx"]] == 1
+
+    # Hot-OAT cooling-no-hijack: cooling fc_active stays ON despite trivial < hws_hyst_k cold dip
+    p_hot = TransferPolicy(meta, spec)
+    z1 = ahu0["zones"][1]
+    for _ in range(3):
+        validate_action(p_hot.get_action(_occ_obs(297.2, oat_k=302.0)), spec)
+    o_mix = _occ_obs(296.40, oat_k=302.0)
+    o_mix[z1["temp_obs_idx"]] = (294.15 - p_hot.zone_temp_mean) / p_hot.zone_temp_std
+    a_hot = validate_action(p_hot.get_action(o_mix), spec)
+    assert a_hot["discrete_action"][ahu0["run_discrete_idx"]] == 1
+
+
+def test_unoccupied_frost_hysteresis_no_flicker() -> None:
+    _, meta, spec, obs = _load_scenario_policy("building_train_1", "fairbanks_1")
+    policy = TransferPolicy(meta, spec)
+    ahu0 = policy.ahu_controllers[0]
+
+    def _night_obs(t_all: float):
+        o = obs.copy()
+        if policy.idx_comfort_now is not None:
+            o[policy.idx_comfort_now] = 0.0
+        if policy.idx_comfort_soon is not None:
+            o[policy.idx_comfort_soon] = 0.0
+        if policy.idx_num_occupants is not None:
+            o[policy.idx_num_occupants] = 0.0
+        for c in policy.ahu_controllers:
+            o[c["oat_idx"]] = 245.0
+            for z in c["zones"]:
+                o[z["temp_obs_idx"]] = (t_all - policy.zone_temp_mean) / policy.zone_temp_std
+        return o
+
+    # Above floor -> OFF
+    assert validate_action(policy.get_action(_night_obs(276.0)), spec)["discrete_action"][ahu0["run_discrete_idx"]] == 0
+    # Drops below 275.5 K -> frost pulse ON, holds until >= 275.55 K (+0.05 K hysteresis)
+    assert validate_action(policy.get_action(_night_obs(275.3)), spec)["discrete_action"][ahu0["run_discrete_idx"]] == 1
+    assert validate_action(policy.get_action(_night_obs(275.52)), spec)["discrete_action"][ahu0["run_discrete_idx"]] == 1
+    # Reaches 275.60 K >= 275.55 K after MIN_ON_STEPS -> turns OFF
+    assert validate_action(policy.get_action(_night_obs(275.60)), spec)["discrete_action"][ahu0["run_discrete_idx"]] == 0
+    # Brief dip to 275.0 K within MIN_FROST_OFF_STEPS=4 holds OFF (anti-flicker), wakes once dwell elapses
+    assert validate_action(policy.get_action(_night_obs(275.0)), spec)["discrete_action"][ahu0["run_discrete_idx"]] == 0
+    assert validate_action(policy.get_action(_night_obs(275.0)), spec)["discrete_action"][ahu0["run_discrete_idx"]] == 0
+    assert validate_action(policy.get_action(_night_obs(275.0)), spec)["discrete_action"][ahu0["run_discrete_idx"]] == 0
+    assert validate_action(policy.get_action(_night_obs(275.0)), spec)["discrete_action"][ahu0["run_discrete_idx"]] == 1
+    # Deep safety drop (< 272.5 K) bypasses MIN_FROST_OFF_STEPS
+    p_emg = TransferPolicy(meta, spec)
+    assert validate_action(p_emg.get_action(_night_obs(275.3)), spec)["discrete_action"][ahu0["run_discrete_idx"]] == 1
+    assert validate_action(p_emg.get_action(_night_obs(275.60)), spec)["discrete_action"][ahu0["run_discrete_idx"]] == 1
+    assert validate_action(p_emg.get_action(_night_obs(275.60)), spec)["discrete_action"][ahu0["run_discrete_idx"]] == 0
+    assert validate_action(p_emg.get_action(_night_obs(272.3)), spec)["discrete_action"][ahu0["run_discrete_idx"]] == 1
+
+
+def test_precond_30min_ramp_preserved() -> None:
+    _, meta, spec, obs = _load_scenario_policy("building_train_1", "fairbanks_1")
+    policy = TransferPolicy(meta, spec)
+    z0 = policy.ahu_controllers[0]["zones"][0]
+
+    obs_cold = obs.copy()
+    for c in policy.ahu_controllers:
+        obs_cold[c["oat_idx"]] = 250.0
+
+    # First 25 min of 05:00 (precond_steps=5 -> 05:25) stays at eco frost floor even in arctic OAT
+    policy.precond_steps = 5
+    lo_early, _ = policy._effective_zone_band(obs_cold, z0, SupervisoryMode.PRE_CONDITIONING)
+    assert lo_early == policy.cfg.eco_frost_temp_k, f"Expected idle before 05:30, got lo={lo_early}"
+
+    # At step 6 (05:30), 30-min pre-heat ramp starts smoothly
+    policy.precond_steps = 6
+    lo_ramp, _ = policy._effective_zone_band(obs_cold, z0, SupervisoryMode.PRE_CONDITIONING)
+    assert lo_ramp > policy.cfg.eco_frost_temp_k
+
+
 if __name__ == "__main__":
     test_policy_config_roundtrip()
     test_supervisory_state_machine()
@@ -450,4 +629,8 @@ if __name__ == "__main__":
     test_cooling_tr_holds_200pa_until_tsup_cold_saturated()
     test_hot_oat_anti_pingpong()
     test_heating_200pa_lock_and_hws_dp_reset()
+    test_dual_max_3tier_sequence_and_308k_dp_match()
+    test_occupied_ahu_off_cycling_and_anti_flicker()
+    test_unoccupied_frost_hysteresis_no_flicker()
+    test_precond_30min_ramp_preserved()
     print("ALL TESTS PASSED!")
