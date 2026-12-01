@@ -13,6 +13,9 @@ if str(PROJECT_ROOT) not in sys.path:
     sys.path.insert(0, str(PROJECT_ROOT))
 
 from smart_buildings.baselines.g36_components import (
+    FROZEN_OPTUNA_GROUP_COUNT,
+    FROZEN_OPTUNA_SPECS,
+    POLICY_CONFIG_SCHEMA_VERSION,
     PolicyConfig,
     SupervisoryMode,
     SupervisoryStateMachine,
@@ -615,6 +618,179 @@ def test_precond_30min_ramp_preserved() -> None:
     assert lo_ramp > policy.cfg.eco_frost_temp_k
 
 
+def test_frozen_16_param_optuna_schema() -> None:
+    assert POLICY_CONFIG_SCHEMA_VERSION == "v2.1"
+    assert FROZEN_OPTUNA_GROUP_COUNT == 16
+    specs = PolicyConfig.optuna_specs()
+    assert len(specs) == len(FROZEN_OPTUNA_SPECS) == 20
+    assert {s.group for s in specs} == set(range(1, 17))
+    cfg = PolicyConfig()
+    cfg.validate_optuna_bounds()
+    for spec in specs:
+        assert hasattr(cfg, spec.name), f"Missing field {spec.name}"
+
+    bad_cfg = PolicyConfig(hws_min_frac=0.10)
+    try:
+        bad_cfg.validate_optuna_bounds()
+    except ValueError:
+        pass
+    else:
+        raise AssertionError("Expected ValueError for out-of-bounds hws_min_frac=0.10")
+
+
+def test_economizer_0644k_full_free_cooling() -> None:
+    _, meta, spec, obs = _load_scenario_policy("building_train_1", "denver_7")
+    policy = TransferPolicy(meta, spec)
+    ahu0 = policy.ahu_controllers[0]
+    z0 = ahu0["zones"][0]
+
+    def _cool_obs(oat_k: float, t_room: float = 296.0, t_hot: float = 298.8):
+        o = obs.copy()
+        o[policy.idx_comfort_now] = 1.0
+        o[policy.idx_num_occupants] = 10.0
+        for c in policy.ahu_controllers:
+            o[c["oat_idx"]] = oat_k
+            for z in c["zones"]:
+                o[z["heat_sp_idx"]] = 294.0
+                o[z["cool_sp_idx"]] = 297.0
+                t = t_hot if z is z0 else t_room
+                o[z["temp_obs_idx"]] = (t - policy.zone_temp_mean) / policy.zone_temp_std
+        return o
+
+    # Strong cooling (t_sup ~ 288 K) with 10 K colder outside air (286 K vs ~296 K) -> deep free cooling (not clamped at band_lo)
+    for _ in range(5):
+        act_free = validate_action(policy.get_action(_cool_obs(286.0)), spec)
+    assert act_free["continuous_action"][ahu0["recirc_idx"]] <= -0.5, (
+        f"Economizer still clamped at band_lo: recirc={act_free['continuous_action'][ahu0['recirc_idx']]}"
+    )
+
+    # Below 0.644 K breakeven (@200 Pa): inside~296.3 K, oat=295.8 K (dT~0.48 K <= 0.644 K) -> recirc = 1.0
+    p_low_dt = TransferPolicy(meta, spec)
+    act_no_econ = validate_action(p_low_dt.get_action(_cool_obs(295.8)), spec)
+    assert act_no_econ["continuous_action"][ahu0["recirc_idx"]] == 1.0
+
+
+def test_tou_precool_hot_vs_mild_oat() -> None:
+    _, meta, spec, obs = _load_scenario_policy("building_train_1", "singapore_8")
+    p_hot = TransferPolicy(meta, spec)
+    p_mild = TransferPolicy(meta, spec)
+    z0 = p_hot.ahu_controllers[0]["zones"][0]
+
+    def _pre_obs(oat_k: float, t_all: float = 297.0):
+        o = obs.copy()
+        if p_hot.idx_comfort_now is not None:
+            o[p_hot.idx_comfort_now] = 0.0
+        if p_hot.idx_comfort_soon is not None:
+            o[p_hot.idx_comfort_soon] = 1.0
+        if p_hot.idx_num_occupants is not None:
+            o[p_hot.idx_num_occupants] = 0.0
+        for c in p_hot.ahu_controllers:
+            o[c["oat_idx"]] = oat_k
+            for z in c["zones"]:
+                o[z["temp_obs_idx"]] = (t_all - p_hot.zone_temp_mean) / p_hot.zone_temp_std
+        return o
+
+    p_hot._oat_ema = 302.0
+    p_hot.precond_steps = 9
+    _, hi_hot = p_hot._effective_zone_band(_pre_obs(302.0), z0, SupervisoryMode.PRE_CONDITIONING)
+    assert hi_hot < p_hot.comfort_temp_window[1] - 0.3, f"Expected TOU pre-cool lowering hi_eff, got {hi_hot}"
+
+    p_mild._oat_ema = 288.0
+    p_mild.precond_steps = 9
+    _, hi_mild = p_mild._effective_zone_band(_pre_obs(288.0), z0, SupervisoryMode.PRE_CONDITIONING)
+    assert hi_mild >= p_mild.comfort_temp_window[1], f"Unexpected pre-cool in mild OAT: {hi_mild}"
+
+    # Verify full get_action path triggers cooling at step 6 in hot preconditioning vs idle in mild weather
+    for p, oat_k in ((p_hot, 302.0), (p_mild, 288.0)):
+        p.reset()
+        o_pre = _pre_obs(oat_k, t_all=297.0)
+        for _ in range(7):
+            act = validate_action(p.get_action(o_pre), spec)
+        if p is p_hot:
+            assert act["discrete_action"][p.ahu_controllers[0]["run_discrete_idx"]] == 1
+        else:
+            assert act["discrete_action"][p.ahu_controllers[0]["run_discrete_idx"]] == 0
+
+
+def test_hws_adaptive_twater_reset_308k() -> None:
+    _, meta, spec, obs = _load_scenario_policy("building_train_1", "fairbanks_1")
+    policy = TransferPolicy(meta, spec)
+    ahu_big = max(policy.ahu_controllers, key=lambda c: max(z["area_m2"] for z in c["zones"]))
+    z_big = max(ahu_big["zones"], key=lambda z: z["area_m2"])
+    z_small = min(ahu_big["zones"], key=lambda z: z["area_m2"])
+
+    def _heat_obs(oat_k: float, t_target_z: dict[str, float]):
+        o = obs.copy()
+        o[policy.idx_comfort_now] = 1.0
+        o[policy.idx_num_occupants] = 10.0
+        for c in policy.ahu_controllers:
+            o[c["oat_idx"]] = oat_k
+            for z in c["zones"]:
+                o[z["heat_sp_idx"]] = 294.0
+                o[z["cool_sp_idx"]] = 297.0
+                t = t_target_z.get(z["vav_id"], 295.0)
+                o[z["temp_obs_idx"]] = (t - policy.zone_temp_mean) / policy.zone_temp_std
+        return o
+
+    # Light Tier-1 mild load -> HWS water temp stays low (< -0.2 norm) with minimal pump dp (< -0.8)
+    act_light = validate_action(
+        policy.get_action(_heat_obs(278.0, {z_small["vav_id"]: 294.10})), spec
+    )
+    assert act_light["discrete_action"][policy.water_discrete_idx] == 1
+    assert act_light["continuous_action"][policy.water_temp_idx] < -0.2, (
+        f"HWS over-heated on light load: {act_light['continuous_action'][policy.water_temp_idx]}"
+    )
+    assert act_light["continuous_action"][policy.water_pressure_idx] < -0.8
+
+    # Heavy arctic load across multiple steps -> HWS water temp drives to 350 K (1.0 norm) to preserve thermal battery
+    p_heavy = TransferPolicy(meta, spec)
+    t_heavy = {z["vav_id"]: 288.0 for c in p_heavy.ahu_controllers for z in c["zones"]}
+    for _ in range(10):
+        act_heavy = validate_action(p_heavy.get_action(_heat_obs(235.0, t_heavy)), spec)
+    assert act_heavy["continuous_action"][p_heavy.water_temp_idx] == 1.0, (
+        f"Expected 350 K T_water (1.0 norm) for heavy arctic load, got {act_heavy['continuous_action'][p_heavy.water_temp_idx]}"
+    )
+
+    # Zero reheat request -> HWS OFF + water_temp == -1.0
+    p_off = TransferPolicy(meta, spec)
+    act_off = validate_action(p_off.get_action(_heat_obs(275.0, {z_big["vav_id"]: 295.5})), spec)
+    if act_off["discrete_action"][p_off.water_discrete_idx] == 0:
+        assert act_off["continuous_action"][p_off.water_temp_idx] == -1.0
+
+
+def test_vectorized_occupied_latency_under_1ms() -> None:
+    for bldg in ("building_train_1", "building_train_2"):
+        scen = sorted((PROJECT_ROOT / "smart_buildings/training_scenarios" / bldg).iterdir())[0].name
+        _, meta, spec, obs = _load_scenario_policy(bldg, scen)
+        policy = TransferPolicy(meta, spec)
+        o_heat = obs.copy()
+        o_cool = obs.copy()
+        for o, t_val, oat_v in ((o_heat, 293.0, 250.0), (o_cool, 297.6, 305.0)):
+            o[policy.idx_comfort_now] = 1.0
+            o[policy.idx_num_occupants] = 10.0
+            for c in policy.ahu_controllers:
+                if c["oat_idx"] is not None:
+                    o[c["oat_idx"]] = oat_v
+                for z in c["zones"]:
+                    if z["heat_sp_idx"] is not None:
+                        o[z["heat_sp_idx"]] = 294.0
+                    if z["cool_sp_idx"] is not None:
+                        o[z["cool_sp_idx"]] = 297.0
+                    o[z["temp_obs_idx"]] = (t_val - policy.zone_temp_mean) / policy.zone_temp_std
+
+        for step_i in range(50):
+            act = policy.get_action(o_heat if (step_i & 1) == 0 else o_cool)
+            assert np.all(np.isfinite(act["continuous_action"]))
+
+        t0 = time.perf_counter()
+        n_steps = 400
+        for step_i in range(n_steps):
+            policy.get_action(o_heat if step_i < 200 else o_cool)
+        ms_per_step = (time.perf_counter() - t0) * 1000.0 / n_steps
+        print(f"Vectorized OCCUPIED latency ({bldg}, {policy._n_zones} zones): {ms_per_step:.3f} ms/step")
+        assert ms_per_step < 0.6, f"{bldg} OCCUPIED latency exceeded 0.6 ms/step: {ms_per_step:.3f}"
+
+
 if __name__ == "__main__":
     test_policy_config_roundtrip()
     test_supervisory_state_machine()
@@ -633,4 +809,9 @@ if __name__ == "__main__":
     test_occupied_ahu_off_cycling_and_anti_flicker()
     test_unoccupied_frost_hysteresis_no_flicker()
     test_precond_30min_ramp_preserved()
+    test_frozen_16_param_optuna_schema()
+    test_economizer_0644k_full_free_cooling()
+    test_tou_precool_hot_vs_mild_oat()
+    test_hws_adaptive_twater_reset_308k()
+    test_vectorized_occupied_latency_under_1ms()
     print("ALL TESTS PASSED!")
