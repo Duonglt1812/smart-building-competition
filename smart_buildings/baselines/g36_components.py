@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import math
 from dataclasses import asdict, dataclass
 from enum import Enum
+from typing import Literal, Protocol, runtime_checkable
 
 import numpy as np
 
@@ -121,6 +123,170 @@ class PolicyConfig:
                 )
 
 
+@dataclass(frozen=True)
+class ThermalLeadTime:
+    """Two-way lead-time prediction returned by an online thermal estimator."""
+
+    lead_time_min: float
+    direction: Literal["heat", "cool", "none"]
+    is_ready: bool
+    est_tau_min: float = 0.0
+
+
+@runtime_checkable
+class ThermalLeadTimeEstimator(Protocol):
+    """Typed boundary contract between TV1 TransferPolicy and TV2 OnlineThermalRLS."""
+
+    def update(
+        self,
+        t_min_k: float,
+        t_max_k: float,
+        t_mean_k: float,
+        oat_k: float,
+        u_heat: float,
+        u_cool: float,
+        dt_min: float = 5.0,
+    ) -> None: ...
+
+    def predict_lead_time(
+        self,
+        t_min_k: float,
+        t_max_k: float,
+        oat_k: float,
+        target_lo_k: float,
+        target_hi_k: float,
+        ramp_safety_factor: float,
+    ) -> ThermalLeadTime: ...
+
+
+@dataclass(frozen=True)
+class ScheduleTelemetry:
+    """Calibrated local schedule countdowns and flags for supervisory & RLS gating."""
+
+    comfort_now: bool
+    comfort_soon: bool
+    is_calibrated: bool
+    minutes_to_open: float | None
+    minutes_to_lunch_end: float | None
+    local_hour: int | None
+    local_dow: int | None
+
+
+class LocalScheduleClock:
+    """Self-calibrating UTC-to-local schedule clock using cyclic hod/dow and comfort edges."""
+
+    def __init__(
+        self,
+        morning_start_hour: int = 6,
+        evening_start_hour: int = 19,
+        step_minutes: int = STEP_MINUTES,
+    ) -> None:
+        self.morning_start_hour = int(morning_start_hour)
+        self.evening_start_hour = int(evening_start_hour)
+        self.step_minutes = int(step_minutes)
+        self.reset()
+
+    def reset(self) -> None:
+        self.is_calibrated: bool = False
+        self.tz_offset_min: int = 0
+        self._seen_step: bool = False
+        self._prev_comfort_soon: bool = False
+        self._prev_comfort_now: bool = False
+
+    @staticmethod
+    def _decode_cyclic_int(
+        sin_val: float | None, cos_val: float | None, period: int
+    ) -> int | None:
+        """Decode cyclic sin/cos pair using round() mod period to avoid float32 boundary wrap."""
+        if sin_val is None or cos_val is None:
+            return None
+        s = float(sin_val)
+        c = float(cos_val)
+        if not (math.isfinite(s) and math.isfinite(c)) or (s == 0.0 and c == 0.0):
+            return None
+        angle = math.atan2(s, c)
+        if angle < 0.0:
+            angle += 2.0 * math.pi
+        return int(round(period * angle / (2.0 * math.pi))) % period
+
+    def update(
+        self,
+        comfort_now: bool,
+        comfort_soon: bool,
+        hod_sin: float | None,
+        hod_cos: float | None,
+        dow_sin: float | None,
+        dow_cos: float | None,
+        fallback_hour: int | None = None,
+    ) -> ScheduleTelemetry:
+        """Calibrate timezone offset on first true schedule rising edge and return local countdowns."""
+        raw_min = self._decode_cyclic_int(hod_sin, hod_cos, 1440)
+        raw_dow = self._decode_cyclic_int(dow_sin, dow_cos, 7)
+
+        if self._seen_step and (not self.is_calibrated) and raw_min is not None:
+            target_local_min: int | None = None
+            if (not self._prev_comfort_soon) and comfort_soon:
+                target_local_min = ((self.morning_start_hour - 1) % 24) * 60
+            elif (not self._prev_comfort_now) and comfort_now:
+                target_local_min = (self.morning_start_hour % 24) * 60
+            if target_local_min is not None:
+                raw_offset = ((target_local_min - raw_min + 720) % 1440) - 720
+                self.tz_offset_min = int(round(raw_offset / 15.0)) * 15
+                self.is_calibrated = True
+
+        self._seen_step = True
+        self._prev_comfort_soon = comfort_soon
+        self._prev_comfort_now = comfort_now
+
+        if self.is_calibrated and raw_min is not None:
+            if raw_dow is not None:
+                sim_week_min = raw_dow * 1440 + raw_min
+                local_week_min = (sim_week_min + self.tz_offset_min) % 10080
+                local_dow = int(local_week_min // 1440)
+                local_min = int(local_week_min % 1440)
+                minutes_to_open = (
+                    0.0
+                    if comfort_now
+                    else float(
+                        min(
+                            ((d * 1440 + self.morning_start_hour * 60) - local_week_min) % 10080
+                            for d in range(5)
+                        )
+                    )
+                )
+            else:
+                local_dow = None
+                local_min = (raw_min + self.tz_offset_min) % 1440
+                minutes_to_open = (
+                    0.0
+                    if comfort_now
+                    else float((self.morning_start_hour * 60 - local_min) % 1440)
+                )
+            local_hour = local_min // 60
+            minutes_to_lunch_end = (
+                float(min(60, 13 * 60 - local_min)) if 11 <= local_hour < 13 else None
+            )
+            return ScheduleTelemetry(
+                comfort_now=comfort_now,
+                comfort_soon=comfort_soon,
+                is_calibrated=True,
+                minutes_to_open=minutes_to_open,
+                minutes_to_lunch_end=minutes_to_lunch_end,
+                local_hour=local_hour,
+                local_dow=local_dow,
+            )
+
+        return ScheduleTelemetry(
+            comfort_now=comfort_now,
+            comfort_soon=comfort_soon,
+            is_calibrated=False,
+            minutes_to_open=None,
+            minutes_to_lunch_end=None,
+            local_hour=fallback_hour,
+            local_dow=raw_dow,
+        )
+
+
 class SupervisoryStateMachine:
     """Tracks daily occupancy state to cut empty-building conditioning and catch holidays/vacancies."""
 
@@ -187,6 +353,8 @@ class SupervisoryStateMachine:
         num_occupants: float | None,
         lead_time_active: bool = False,
         hour: int | None = None,
+        lunch_recovery_active: bool = False,
+        lunch_guard_min_override: float | None = None,
     ) -> SupervisoryMode:
         # Rising edge of scheduled workday resets daily holiday/occupancy counters.
         if comfort_now and not self.prev_comfort_now:
@@ -221,7 +389,14 @@ class SupervisoryStateMachine:
             elif occ_present is False and self.seen_occupant_today:
                 if 11 <= cur_hour <= 13:
                     self.vacancy_steps += 1
-                    if self.vacancy_steps * self.step_minutes <= self.cfg.lunch_guard_min:
+                    guard_min = (
+                        float(self.cfg.lunch_guard_min)
+                        if lunch_guard_min_override is None
+                        else float(lunch_guard_min_override)
+                    )
+                    if (not lunch_recovery_active) and (
+                        self.vacancy_steps * self.step_minutes <= guard_min
+                    ):
                         mode = SupervisoryMode.LUNCH_VACANCY
                     else:
                         mode = SupervisoryMode.OCCUPIED
