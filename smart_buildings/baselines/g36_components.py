@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import asdict, dataclass
 from enum import Enum
+from typing import Literal
 
 import numpy as np
 
@@ -21,6 +22,16 @@ class SupervisoryMode(str, Enum):
     PRE_CONDITIONING = "pre_conditioning"
     OCCUPIED = "occupied"
     PRE_DEPARTURE_COAST = "pre_departure_coast"
+
+
+@dataclass(frozen=True)
+class ThermalLeadTime:
+    """Per-AHU pre-conditioning estimate. Use the baseline when is_ready is false."""
+
+    lead_time_min: float
+    direction: Literal["heat", "cool", "none"]
+    is_ready: bool
+    est_tau_min: float | None
 
 
 @dataclass(frozen=True)
