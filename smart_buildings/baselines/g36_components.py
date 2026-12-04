@@ -130,7 +130,7 @@ class ThermalLeadTime:
     lead_time_min: float
     direction: Literal["heat", "cool", "none"]
     is_ready: bool
-    est_tau_min: float = 0.0
+    est_tau_min: float | None = None
 
 
 @runtime_checkable

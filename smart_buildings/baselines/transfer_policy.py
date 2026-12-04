@@ -54,7 +54,9 @@ ECON_K_PER_PA = 0.00322
 CV_AREA_M2 = 0.04  # 20 cm x 20 cm control volume default
 COLD_SETBACK_OAT_HIGH_K = 275.0
 COLD_SETBACK_OAT_SPAN_K = 15.0  # Ramps from 275 K down to 260 K
-RLS_MAX_LEAD_TIME_MIN = 270.0
+RLS_MAX_HEAT_LEAD_MIN = 45.0
+RLS_MAX_COOL_LEAD_MIN = 120.0
+RLS_MAX_LEAD_TIME_MIN = max(RLS_MAX_HEAT_LEAD_MIN, RLS_MAX_COOL_LEAD_MIN)
 RLS_ROLLOUT_INTERVAL_STEPS = 3
 RLS_LUNCH_MIN_LEAD_MIN = 5.0
 RLS_LUNCH_MAX_LEAD_MIN = 55.0
@@ -68,7 +70,7 @@ class TransferPolicy:
         building_meta_data: dict[str, Any],
         action_spec: Any,
         config: PolicyConfig | None = None,
-        use_rls: bool = False,
+        use_rls: bool = True,
         thermal_estimator: ThermalLeadTimeEstimator | None = None,
     ) -> None:
         self.metadata = building_meta_data
@@ -128,7 +130,10 @@ class TransferPolicy:
                     from smart_buildings.baselines.online_sysid import OnlineThermalRLS
 
                     self._thermal_estimator = OnlineThermalRLS(
-                        forget_lambda=self.cfg.rls_forget_lambda
+                        forget_lambda=0.9985,
+                        theta_prior=(0.0, 0.05, 0.08, -0.08),
+                        idle_leak=0.0005,
+                        bias_bound=0.08,
                     )
                 except ImportError:
                     self._thermal_estimator = None
@@ -666,10 +671,15 @@ class TransferPolicy:
         lead = float(est.lead_time_min)
         if not math.isfinite(lead):
             return ThermalLeadTime(0.0, "none", False, 0.0)
-        lead = min(RLS_MAX_LEAD_TIME_MIN, max(0.0, lead))
+        max_lead = (
+            RLS_MAX_HEAT_LEAD_MIN
+            if direction == "heat"
+            else (RLS_MAX_COOL_LEAD_MIN if direction == "cool" else RLS_MAX_LEAD_TIME_MIN)
+        )
+        lead = min(max_lead, max(0.0, lead))
+        tau = float(est.est_tau_min) if (est.est_tau_min is not None and math.isfinite(est.est_tau_min)) else 0.0
         if direction == "none" or lead <= 0.0:
-            return ThermalLeadTime(0.0, "none", True, float(est.est_tau_min) if math.isfinite(est.est_tau_min) else 0.0)
-        tau = float(est.est_tau_min) if math.isfinite(est.est_tau_min) else 0.0
+            return ThermalLeadTime(0.0, "none", True, tau)
         return ThermalLeadTime(lead, direction, True, tau)
 
     def _rls_precond_band(
@@ -685,7 +695,7 @@ class TransferPolicy:
         denom = max(float(active_lead_min), float(STEP_MINUTES))
         progress = min(1.0, max(0.0, 1.0 - rem / denom))
         if direction == "heat":
-            return c_lo + self.cfg.margin_heat_k * progress, 330.0
+            return c_lo - 6.0 * (1.0 - progress), 330.0
         if direction == "cool":
             if (
                 oat_ref is not None
@@ -702,16 +712,16 @@ class TransferPolicy:
     def _record_prev_effort(self, continuous: np.ndarray, discrete: np.ndarray) -> None:
         """Record normalized scalar heating and cooling effort [0, 1] for next-step RLS update."""
         u_cool = 0.0
-        if len(self._ahu_run_disc_idx) > 0:
+        n_ahu_run = len(self._ahu_run_disc_idx)
+        if n_ahu_run > 0:
             on_mask = discrete[self._ahu_run_disc_idx] > 0
-            if np.any(on_mask):
+            if on_mask.any():
                 u_vals = continuous[self._ahu_temp_cont_idx]
-                cool_effort = np.where(
-                    on_mask & (u_vals < 0.15),
-                    np.clip((0.15 - u_vals) / 1.15, 0.0, 1.0),
-                    0.0,
-                )
-                u_cool = float(cool_effort.mean())
+                active_cool = on_mask & (u_vals < 0.15)
+                if active_cool.any():
+                    eff = (0.15 - u_vals[active_cool]) / 1.15
+                    eff = np.minimum(1.0, eff)
+                    u_cool = float(eff.sum()) / float(n_ahu_run)
 
         u_heat = 0.0
         if (
@@ -719,9 +729,8 @@ class TransferPolicy:
             and discrete[self.water_discrete_idx] > 0
             and len(self._all_reheat_idx_arr) > 0
         ):
-            max_rh = float(continuous[self._all_reheat_idx_arr].max())
-            if max_rh > -0.99:
-                u_heat = min(1.0, max(0.0, 0.5 * (max_rh + 1.0)))
+            rh = continuous[self._all_reheat_idx_arr]
+            u_heat = float(np.clip(0.5 * (rh + 1.0), 0.0, 1.0).mean())
         self._prev_u_heat = u_heat
         self._prev_u_cool = u_cool
 
@@ -803,24 +812,22 @@ class TransferPolicy:
                     else (1.0 - OAT_EMA_ALPHA) * self._oat_ema + OAT_EMA_ALPHA * mean_oat_val
                 )
 
-            t_all = (
-                obs_arr[self._z_temp_idx] * self.zone_temp_std + self.zone_temp_mean
-                if self._n_zones > 0
-                else np.empty(0, dtype=np.float64)
-            )
-            all_finite_t = bool(np.isfinite(t_all).all()) if self._n_zones > 0 else True
-            t_min_k = t_max_k = t_mean_k = float("nan")
             if self._n_zones > 0:
-                if all_finite_t:
-                    t_min_k = float(t_all.min())
-                    t_max_k = float(t_all.max())
-                    t_mean_k = float(t_all.mean())
-                else:
+                t_all = obs_arr[self._z_temp_idx] * self.zone_temp_std + self.zone_temp_mean
+                t_min_k = float(t_all.min())
+                t_max_k = float(t_all.max())
+                t_mean_k = float(t_all.mean())
+                all_finite_t = math.isfinite(t_min_k) and math.isfinite(t_max_k) and math.isfinite(t_mean_k)
+                if not all_finite_t:
                     valid_t = t_all[np.isfinite(t_all)]
                     if len(valid_t) > 0:
                         t_min_k = float(valid_t.min())
                         t_max_k = float(valid_t.max())
                         t_mean_k = float(valid_t.mean())
+            else:
+                t_all = np.empty(0, dtype=np.float64)
+                all_finite_t = True
+                t_min_k = t_max_k = t_mean_k = float("nan")
 
             has_valid_thermo = (
                 self._thermal_estimator is not None
@@ -865,7 +872,7 @@ class TransferPolicy:
                         self._cached_morning_lead is None
                         or (self._rls_eval_counter % RLS_ROLLOUT_INTERVAL_STEPS) == 0
                     ):
-                        target_lo = c_lo_win + self.cfg.margin_heat_k
+                        target_lo = c_lo_win
                         if (
                             self._oat_ema is not None
                             and self._oat_ema > TOU_PRECOOL_OAT_THRESH_K
@@ -900,13 +907,12 @@ class TransferPolicy:
 
             lunch_recovery_active = False
             lunch_guard_min_override: float | None = None
-            occ_present_now = self.supervisor._is_occupied(num_occ, comfort_now=comfort_now)
             in_lunch_window = (
                 comfort_now
                 and self.supervisor.seen_occupant_today
-                and (occ_present_now is False)
                 and (cur_hour is not None and 11 <= cur_hour <= 13)
                 and has_valid_thermo
+                and (self.supervisor._is_occupied(num_occ, comfort_now=comfort_now) is False)
             )
             if in_lunch_window:
                 if (

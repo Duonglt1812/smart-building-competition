@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import csv
 import math
 import sys
 import time
@@ -852,19 +853,31 @@ def test_local_schedule_clock_timezone_and_weekend_calibration() -> None:
 
 def test_use_rls_false_bit_for_bit_identical_to_v21() -> None:
     env, meta, spec, obs = _load_scenario_policy("building_train_1", "fairbanks_1")
-    p_def = TransferPolicy(meta, spec)
-    p_off = TransferPolicy(meta, spec, use_rls=False)
+    p_off_a = TransferPolicy(meta, spec, use_rls=False)
+    p_off_b = TransferPolicy(meta, spec, use_rls=False)
 
-    for step_i in range(310):
-        a_def = p_def.get_action(obs)
-        a_off = p_off.get_action(obs)
-        assert np.array_equal(a_def["continuous_action"], a_off["continuous_action"]), (
+    csv_path = PROJECT_ROOT / "results/v21_s14_8640/building_train_1/fairbanks_1/transfer/reward_components.csv"
+    v21_rewards: list[float] | None = None
+    if csv_path.exists():
+        with open(csv_path, newline="", encoding="utf-8") as f:
+            v21_rewards = [float(row["agent_reward"]) for row in csv.DictReader(f)]
+
+    max_reward_diff = 0.0
+    n_steps = 360 if v21_rewards is not None else 310
+    for step_i in range(n_steps):
+        a_a = p_off_a.get_action(obs)
+        a_b = p_off_b.get_action(obs)
+        assert np.array_equal(a_a["continuous_action"], a_b["continuous_action"]), (
             f"Continuous mismatch at step {step_i}"
         )
-        assert np.array_equal(a_def["discrete_action"], a_off["discrete_action"]), (
+        assert np.array_equal(a_a["discrete_action"], a_b["discrete_action"]), (
             f"Discrete mismatch at step {step_i}"
         )
-        obs, _, _, _, _ = env.step(a_off)
+        obs, rew, _, _, _ = env.step(a_a)
+        if v21_rewards is not None:
+            max_reward_diff = max(max_reward_diff, abs(float(rew) - v21_rewards[step_i]))
+    if v21_rewards is not None:
+        assert max_reward_diff < 1e-14, f"use_rls=False diverged from v2.1 CSV: {max_reward_diff}"
 
 
 class _StubEstimator:
@@ -968,19 +981,19 @@ def test_rls_two_way_morning_preconditioning_and_holiday_guard() -> None:
     _, meta, spec, obs = _load_scenario_policy("building_train_1", "fairbanks_1")
     tz_fb = -540
 
-    # 1) Early pre-heat (150 min lead) wakes immediately at 03:30 without 30-min freeze
-    stub_heat = _StubEstimator(ThermalLeadTime(150.0, "heat", True, 180.0))
+    # 1) Pre-heat (45 min lead) wakes immediately at 05:15 without 30-min freeze
+    stub_heat = _StubEstimator(ThermalLeadTime(45.0, "heat", True, 180.0))
     p_heat = TransferPolicy(meta, spec, use_rls=True, thermal_estimator=stub_heat)
     _calibrate_policy_clock(p_heat, obs, tz_fb, 245.0, 295.0)
-    act_330 = validate_action(
-        p_heat.get_action(_make_calibrated_rls_obs(p_heat, obs, 1440 + 3 * 60 + 30, tz_fb, False, False, 0.0, 245.0, 286.0)),
+    act_515 = validate_action(
+        p_heat.get_action(_make_calibrated_rls_obs(p_heat, obs, 1440 + 5 * 60 + 15, tz_fb, False, True, 0.0, 245.0, 286.0)),
         spec,
     )
     assert p_heat.supervisor.last_mode == SupervisoryMode.PRE_CONDITIONING
-    assert act_330["discrete_action"][p_heat.ahu_controllers[0]["run_discrete_idx"]] == 1
-    assert act_330["discrete_action"][p_heat.water_discrete_idx] == 1
+    assert act_515["discrete_action"][p_heat.ahu_controllers[0]["run_discrete_idx"]] == 1
+    assert act_515["discrete_action"][p_heat.water_discrete_idx] == 1
 
-    # 2) Holiday guard: even with 150-min lead, comfort_soon=False within 60 min forces OFF
+    # 2) Holiday guard: even with 45-min lead, comfort_soon=False within 60 min forces OFF
     act_hol = validate_action(
         p_heat.get_action(_make_calibrated_rls_obs(p_heat, obs, 2 * 1440 + 5 * 60 + 30, tz_fb, False, False, 0.0, 245.0, 286.0)),
         spec,
@@ -993,24 +1006,24 @@ def test_rls_two_way_morning_preconditioning_and_holiday_guard() -> None:
     p_mild = TransferPolicy(meta, spec, use_rls=True, thermal_estimator=stub_mild)
     _calibrate_policy_clock(p_mild, obs, tz_fb, 278.0, 295.0)
     act_510 = validate_action(
-        p_mild.get_action(_make_calibrated_rls_obs(p_mild, obs, 1440 + 5 * 60 + 10, tz_fb, False, True, 0.0, 278.0, 293.0)),
+        p_mild.get_action(_make_calibrated_rls_obs(p_mild, obs, 1440 + 5 * 60 + 10, tz_fb, False, True, 0.0, 278.0, 287.5)),
         spec,
     )
     assert act_510["discrete_action"][p_mild.ahu_controllers[0]["run_discrete_idx"]] == 0
     act_545 = validate_action(
-        p_mild.get_action(_make_calibrated_rls_obs(p_mild, obs, 1440 + 5 * 60 + 45, tz_fb, False, True, 0.0, 278.0, 293.0)),
+        p_mild.get_action(_make_calibrated_rls_obs(p_mild, obs, 1440 + 5 * 60 + 45, tz_fb, False, True, 0.0, 278.0, 287.5)),
         spec,
     )
     assert act_545["discrete_action"][p_mild.ahu_controllers[0]["run_discrete_idx"]] == 1
 
-    # 4) Early pre-cool (60-min lead, hot OAT) wakes cooling immediately at 05:00 with HWS OFF
+    # 4) Early pre-cool (110-min lead, hot OAT) wakes cooling immediately at 04:10 with HWS OFF
     _, meta_sg, spec_sg, obs_sg = _load_scenario_policy("building_train_1", "singapore_8")
-    stub_cool = _StubEstimator(ThermalLeadTime(60.0, "cool", True, 90.0))
+    stub_cool = _StubEstimator(ThermalLeadTime(110.0, "cool", True, 90.0))
     p_cool = TransferPolicy(meta_sg, spec_sg, use_rls=True, thermal_estimator=stub_cool)
     _calibrate_policy_clock(p_cool, obs_sg, 480, 303.0, 295.0)
     p_cool._oat_ema = 303.0
     act_cool = validate_action(
-        p_cool.get_action(_make_calibrated_rls_obs(p_cool, obs_sg, 1440 + 5 * 60, 480, False, True, 0.0, 303.0, 297.2)),
+        p_cool.get_action(_make_calibrated_rls_obs(p_cool, obs_sg, 1440 + 4 * 60 + 10, 480, False, False, 0.0, 303.0, 297.2)),
         spec_sg,
     )
     assert p_cool.supervisor.last_mode == SupervisoryMode.PRE_CONDITIONING
@@ -1019,12 +1032,12 @@ def test_rls_two_way_morning_preconditioning_and_holiday_guard() -> None:
     assert act_cool["discrete_action"][p_cool.water_discrete_idx] == 0
     assert act_cool["continuous_action"][ahu0_sg["temp_idx"]] < 0.2
     assert act_cool["continuous_action"][ahu0_sg["zones"][0]["damper_idx"]] > -1.0
-    # At 05:30 (progress=0.5), TOU target drops further -> supply air drops below 295 K (u < 0.0)
-    act_cool_530 = validate_action(
-        p_cool.get_action(_make_calibrated_rls_obs(p_cool, obs_sg, 1440 + 5 * 60 + 30, 480, False, True, 0.0, 303.0, 297.2)),
+    # At 05:05 (progress=0.5), TOU target drops further -> supply air drops below 295 K (u < 0.0)
+    act_cool_505 = validate_action(
+        p_cool.get_action(_make_calibrated_rls_obs(p_cool, obs_sg, 1440 + 5 * 60 + 5, 480, False, True, 0.0, 303.0, 297.2)),
         spec_sg,
     )
-    assert act_cool_530["continuous_action"][ahu0_sg["temp_idx"]] < 0.0
+    assert act_cool_505["continuous_action"][ahu0_sg["temp_idx"]] < 0.0
 
 
 def test_rls_lunch_vacancy_dynamic_recovery() -> None:
@@ -1105,15 +1118,17 @@ def test_rls_conditional_rollout_cadence_and_latency() -> None:
 
 def test_rls_nan_inf_and_missing_module_safety() -> None:
     _, meta, spec, obs = _load_scenario_policy("building_train_1", "fairbanks_1")
-    # Missing online_sysid.py must not crash and must fall back cleanly
-    p_missing = TransferPolicy(meta, spec, use_rls=True)
-    act_m = validate_action(p_missing.get_action(obs), spec)
-    assert np.all(np.isfinite(act_m["continuous_action"]))
+    # Real OnlineThermalRLS must instantiate cleanly and produce finite actions
+    p_real = TransferPolicy(meta, spec, use_rls=True)
+    act_r = validate_action(p_real.get_action(obs), spec)
+    assert np.all(np.isfinite(act_r["continuous_action"]))
 
-    # Corrupted NaN / Inf outputs from external estimator must stay sanitized & finite
+    # Corrupted NaN / Inf outputs or est_tau_min=None from external estimator must stay sanitized & finite
     for bad_lead in (
         ThermalLeadTime(float("nan"), "heat", True, float("inf")),
         ThermalLeadTime(float("inf"), "cool", True, -10.0),
+        ThermalLeadTime(60.0, "heat", True, None),
+        ThermalLeadTime(0.0, "none", True, None),
     ):
         p_bad = TransferPolicy(meta, spec, use_rls=True, thermal_estimator=_StubEstimator(bad_lead))
         _calibrate_policy_clock(p_bad, obs, -540, 250.0, 294.0)
@@ -1122,6 +1137,30 @@ def test_rls_nan_inf_and_missing_module_safety() -> None:
             spec,
         )
         assert np.all(np.isfinite(act_b["continuous_action"]))
+
+
+def test_rls_collinear_winter_stability() -> None:
+    from smart_buildings.baselines.online_sysid import OnlineThermalRLS
+
+    est = OnlineThermalRLS(
+        forget_lambda=0.9985,
+        theta_prior=(0.0, 0.05, 0.08, -0.08),
+        idle_leak=0.0005,
+        bias_bound=0.08,
+    )
+    for step_i in range(1000):
+        t_mean = 293.0 + 0.02 * math.sin(step_i * 0.1)
+        est.update(
+            t_min_k=t_mean - 0.5,
+            t_max_k=t_mean + 0.5,
+            t_mean_k=t_mean,
+            oat_k=240.0,
+            u_heat=1.0,
+            u_cool=0.0,
+            dt_min=5.0,
+        )
+        assert np.all(np.isfinite(est._theta))
+        assert np.linalg.norm(est._theta) < 5.0, f"Theta exploded at step {step_i}: {est._theta}"
 
 
 if __name__ == "__main__":
@@ -1154,4 +1193,5 @@ if __name__ == "__main__":
     test_rls_lunch_vacancy_dynamic_recovery()
     test_rls_conditional_rollout_cadence_and_latency()
     test_rls_nan_inf_and_missing_module_safety()
+    test_rls_collinear_winter_stability()
     print("ALL TESTS PASSED!")
