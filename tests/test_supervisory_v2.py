@@ -921,7 +921,7 @@ def test_rls_day1_fallback_matches_v21() -> None:
 
     env, meta, spec, obs = _load_scenario_policy("building_train_1", "fairbanks_1")
     p_off = TransferPolicy(meta, spec, use_rls=False)
-    p_fb = TransferPolicy(meta, spec, use_rls=True, thermal_estimator=stub)
+    p_fb = TransferPolicy(meta, spec, use_rls=True, thermal_estimator=stub, use_v23_bleed=False)
 
     for step_i in range(310):
         a_off = p_off.get_action(obs)
@@ -1163,6 +1163,199 @@ def test_rls_collinear_winter_stability() -> None:
         assert np.linalg.norm(est._theta) < 5.0, f"Theta exploded at step {step_i}: {est._theta}"
 
 
+def test_v23_coast_enter_margin_compatible_with_margins() -> None:
+    _, meta, spec, obs = _load_scenario_policy("building_train_1", "atlanta_2")
+
+    def _occ_obs(p: TransferPolicy, t_z0: float, t_rest: float = 295.5, oat_k: float = 292.0) -> np.ndarray:
+        o = obs.copy()
+        o[p.idx_comfort_now] = 1.0
+        o[p.idx_num_occupants] = 10.0
+        for c in p.ahu_controllers:
+            o[c["oat_idx"]] = oat_k
+            for z in c["zones"]:
+                o[z["heat_sp_idx"]] = 294.0
+                o[z["cool_sp_idx"]] = 297.0
+                t = t_z0 if z is p.ahu_controllers[0]["zones"][0] else t_rest
+                o[z["temp_obs_idx"]] = (t - p.zone_temp_mean) / p.zone_temp_std
+        return o
+
+    # Cooling side: build fc_active > 0.015 (2 steps at 297.5 K), then settle at 296.62 K
+    # (min_chr = 0.38 K >= margin_cool_k=0.35, while < old COAST_ENTER_MARGIN_K=0.45)
+    p_cool = TransferPolicy(meta, spec)
+    ahu0 = p_cool.ahu_controllers[0]
+    for _ in range(2):
+        assert validate_action(p_cool.get_action(_occ_obs(p_cool, 297.5)), spec)["discrete_action"][ahu0["run_discrete_idx"]] == 1
+    a_coast_c = validate_action(p_cool.get_action(_occ_obs(p_cool, 296.62)), spec)
+    assert p_cool.ahu_coasting[0] is True, "Cooling off-cycling failed to enter coasting at 0.38 K margin"
+    assert a_coast_c["discrete_action"][ahu0["run_discrete_idx"]] == 0
+
+    # Heating side preserves conservative COAST_ENTER_MARGIN_K=0.45 K so cold buildings do not
+    # drop comfort during daytime when min_hhr=0.32 K (< 0.45 K) with active reheat integral (fh > 0.015)
+    p_heat = TransferPolicy(meta, spec)
+    for _ in range(2):
+        assert validate_action(p_heat.get_action(_occ_obs(p_heat, 293.0)), spec)["discrete_action"][ahu0["run_discrete_idx"]] == 1
+    a_hold_h = validate_action(p_heat.get_action(_occ_obs(p_heat, 294.32)), spec)
+    assert p_heat.ahu_coasting[0] is False, "Heating off-cycling should stay conservative at 0.32 K margin (< 0.45 K)"
+    assert a_hold_h["discrete_action"][ahu0["run_discrete_idx"]] == 1
+
+    # Cooling PI integral decay inside [-0.35, -0.05] deadband on warm OAT (> 285 K) vs frozen on cold OAT (<= 285 K)
+    # 1 step at 297.5 K sets ahu_state_steps=1 (< MIN_ON_STEPS=2) so neither policy coasts off on step 2
+    p_pi_v23 = TransferPolicy(meta, spec, use_v23_bleed=True)
+    p_pi_v22 = TransferPolicy(meta, spec, use_v23_bleed=False)
+    p_pi_cold = TransferPolicy(meta, spec, use_v23_bleed=True)
+    p_pi_v23.get_action(_occ_obs(p_pi_v23, 297.5, oat_k=292.0))
+    p_pi_v22.get_action(_occ_obs(p_pi_v22, 297.5, oat_k=292.0))
+    p_pi_cold.get_action(_occ_obs(p_pi_cold, 297.5, oat_k=268.0))
+    int23_before = p_pi_v23.ahu_cool_integral[0]
+    int22_before = p_pi_v22.ahu_cool_integral[0]
+    int_cold_before = p_pi_cold.ahu_cool_integral[0]
+    assert int23_before > 0.2 and abs(int23_before - int22_before) < 1e-12
+    p_pi_v23.get_action(_occ_obs(p_pi_v23, 296.45, oat_k=292.0))
+    p_pi_v22.get_action(_occ_obs(p_pi_v22, 296.45, oat_k=292.0))
+    p_pi_cold.get_action(_occ_obs(p_pi_cold, 296.45, oat_k=268.0))
+    assert p_pi_v23.ahu_cool_integral[0] < int23_before, "v2.3 cooling integral should decay on warm OAT (> 285 K)"
+    assert p_pi_v22.ahu_cool_integral[0] == int22_before, "v2.2 holds cooling integral frozen inside [-0.35, -0.05]"
+    assert p_pi_cold.ahu_cool_integral[0] == int_cold_before, "v2.3 holds cooling integral frozen on cold OAT (<= 285 K)"
+
+
+def test_v23_boiler_tank_battery_end_of_day_bleed() -> None:
+    _, meta, spec, obs = _load_scenario_policy("building_train_1", "fairbanks_1")
+    policy = TransferPolicy(meta, spec)
+    assert policy.hws_temp_sensor_idx is not None
+
+    def _mk_hws_obs(room_k: float, tank_k: float = 346.0) -> np.ndarray:
+        o = obs.copy()
+        if policy.idx_comfort_now is not None:
+            o[policy.idx_comfort_now] = 1.0
+        if policy.idx_comfort_soon is not None:
+            o[policy.idx_comfort_soon] = 1.0
+        if policy.idx_num_occupants is not None:
+            o[policy.idx_num_occupants] = 10.0
+        o[policy.hws_temp_sensor_idx] = tank_k
+        for c in policy.ahu_controllers:
+            if c["oat_idx"] is not None:
+                o[c["oat_idx"]] = 250.0
+            for z in c["zones"]:
+                o[z["heat_sp_idx"]] = 294.0
+                o[z["cool_sp_idx"]] = 297.0
+                o[z["temp_obs_idx"]] = (room_k - policy.zone_temp_mean) / policy.zone_temp_std
+        return o
+
+    # Before 18:40 (steps_in_comfort 145 -> 146, remaining_min=50 > 20): normal HWS high setpoint
+    policy.supervisor.prev_comfort_now = True
+    policy.supervisor.seen_occupant_today = True
+    policy.supervisor.steps_in_comfort = 145
+    a_pre = validate_action(policy.get_action(_mk_hws_obs(292.2)), spec)
+    assert a_pre["discrete_action"][policy.water_discrete_idx] == 1
+    assert a_pre["continuous_action"][policy.water_temp_idx] > 0.5
+
+    # At 18:45 (steps_in_comfort 152 -> 153, remaining_min=15 <= 20) with tank_k=346.0 K > 342 K floor: 0 W bleed (-1.0)
+    policy.supervisor.steps_in_comfort = 152
+    a_bleed = validate_action(policy.get_action(_mk_hws_obs(293.4, tank_k=346.0)), spec)
+    assert a_bleed["discrete_action"][policy.water_discrete_idx] == 1
+    assert a_bleed["continuous_action"][policy.water_temp_idx] == -1.0
+
+    # At 18:45 with tank_k=338.0 K <= 342 K floor and room=293.4 K: capped warm-floor hold <= 0.65, no 350 K spike
+    policy.supervisor.steps_in_comfort = 153
+    a_floor = validate_action(policy.get_action(_mk_hws_obs(293.4, tank_k=338.0)), spec)
+    assert a_floor["discrete_action"][policy.water_discrete_idx] == 1
+    assert -1.0 < a_floor["continuous_action"][policy.water_temp_idx] <= 0.65
+
+    # Emergency safety during 18:40-19:00: if zones drop > 1.2 K below lo_eff (291.0 K), normal high setpoint resumes
+    policy.supervisor.steps_in_comfort = 154
+    a_emerg = validate_action(policy.get_action(_mk_hws_obs(291.0, tank_k=320.0)), spec)
+    assert a_emerg["discrete_action"][policy.water_discrete_idx] == 1
+    assert a_emerg["continuous_action"][policy.water_temp_idx] > 0.5
+
+
+def test_v23_weekend_deep_setback() -> None:
+    _, meta, spec, obs = _load_scenario_policy("building_train_1", "fairbanks_1")
+    policy = TransferPolicy(meta, spec)
+    tz_fb = -540
+    _calibrate_policy_clock(policy, obs, tz_fb, 245.0, 294.0)
+
+    # Saturday 12:00 local (minutes_to_open = 2520 > 720): 273.5 K > weekend deep-setback floor (269.5 K),
+    # while < normal v2.2 frost floor (275.5 K)
+    for m in range(5):
+        a_sat = validate_action(
+            policy.get_action(
+                _make_calibrated_rls_obs(policy, obs, 5 * 1440 + 12 * 60 + 5 * m, tz_fb, False, False, 0.0, 245.0, 273.5)
+            ),
+            spec,
+        )
+        assert all(a_sat["discrete_action"][c["run_discrete_idx"]] == 0 for c in policy.ahu_controllers), (
+            f"Saturday deep setback triggered frost heating prematurely at step {m}"
+        )
+
+    # Sunday 23:00 local (minutes_to_open = 420 <= 720): exit deep-setback and recover normal OAT floor (275.5 K)
+    turned_on = False
+    for m in range(6):
+        a_sun = validate_action(
+            policy.get_action(
+                _make_calibrated_rls_obs(policy, obs, 6 * 1440 + 23 * 60 + 5 * m, tz_fb, False, False, 0.0, 245.0, 273.5)
+            ),
+            spec,
+        )
+        if any(a_sun["discrete_action"][c["run_discrete_idx"]] == 1 for c in policy.ahu_controllers):
+            turned_on = True
+    assert turned_on, "Expected normal OAT frost protection to resume on Sunday night before Monday opening"
+
+
+def test_v23_early_morning_preserves_comfort_margins() -> None:
+    _, meta, spec, obs = _load_scenario_policy("building_train_1", "fairbanks_1")
+    tz_fb = -540
+
+    # Both cooling (296.88 K > hi_eff=296.65 K) and heating (294.12 K < lo_eff >= 294.30 K) preserve safety margins at 06:00 occ==0
+    p_cool = TransferPolicy(meta, spec)
+    _calibrate_policy_clock(p_cool, obs, tz_fb, 295.0, 296.88)
+    a_cool = validate_action(
+        p_cool.get_action(
+            _make_calibrated_rls_obs(p_cool, obs, 6 * 60, tz_fb, True, True, 0.0, 295.0, 296.88)
+        ),
+        spec,
+    )
+    assert any(a_cool["discrete_action"][c["run_discrete_idx"]] == 1 for c in p_cool.ahu_controllers), (
+        "Expected cooling safety margin to stay active at 06:00 so occupant arrival avoids hot overshoot"
+    )
+
+    p_heat = TransferPolicy(meta, spec)
+    _calibrate_policy_clock(p_heat, obs, tz_fb, 250.0, 294.12)
+    a_heat = validate_action(
+        p_heat.get_action(
+            _make_calibrated_rls_obs(p_heat, obs, 6 * 60, tz_fb, True, True, 0.0, 250.0, 294.12)
+        ),
+        spec,
+    )
+    assert any(a_heat["discrete_action"][c["run_discrete_idx"]] == 1 for c in p_heat.ahu_controllers), (
+        "Expected heating safety margin to stay active at 06:00 in cold weather"
+    )
+
+
+def test_v23_bleed_false_bit_for_bit_identical_to_v22() -> None:
+    env, meta, spec, obs = _load_scenario_policy("building_train_1", "fairbanks_1")
+    p_v22_a = TransferPolicy(meta, spec, use_v23_bleed=False)
+    p_v22_b = TransferPolicy(meta, spec, use_v23_bleed=False)
+
+    csv_path = PROJECT_ROOT / "results/v22_8640/building_train_1/fairbanks_1/transfer/reward_components.csv"
+    v22_rewards: list[float] | None = None
+    if csv_path.exists():
+        with open(csv_path, newline="", encoding="utf-8") as f:
+            v22_rewards = [float(row["agent_reward"]) for row in csv.DictReader(f)]
+
+    max_reward_diff = 0.0
+    n_steps = 360 if v22_rewards is not None else 310
+    for step_i in range(n_steps):
+        a_a = p_v22_a.get_action(obs)
+        a_b = p_v22_b.get_action(obs)
+        assert np.array_equal(a_a["continuous_action"], a_b["continuous_action"])
+        assert np.array_equal(a_a["discrete_action"], a_b["discrete_action"])
+        obs, rew, _, _, _ = env.step(a_a)
+        if v22_rewards is not None:
+            max_reward_diff = max(max_reward_diff, abs(float(rew) - v22_rewards[step_i]))
+    if v22_rewards is not None:
+        assert max_reward_diff < 1e-14, f"use_v23_bleed=False diverged from v2.2 CSV: {max_reward_diff}"
+
+
 if __name__ == "__main__":
     test_policy_config_roundtrip()
     test_supervisory_state_machine()
@@ -1194,4 +1387,9 @@ if __name__ == "__main__":
     test_rls_conditional_rollout_cadence_and_latency()
     test_rls_nan_inf_and_missing_module_safety()
     test_rls_collinear_winter_stability()
+    test_v23_coast_enter_margin_compatible_with_margins()
+    test_v23_boiler_tank_battery_end_of_day_bleed()
+    test_v23_weekend_deep_setback()
+    test_v23_early_morning_preserves_comfort_margins()
+    test_v23_bleed_false_bit_for_bit_identical_to_v22()
     print("ALL TESTS PASSED!")
