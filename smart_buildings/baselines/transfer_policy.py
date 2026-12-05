@@ -60,6 +60,15 @@ RLS_MAX_LEAD_TIME_MIN = max(RLS_MAX_HEAT_LEAD_MIN, RLS_MAX_COOL_LEAD_MIN)
 RLS_ROLLOUT_INTERVAL_STEPS = 3
 RLS_LUNCH_MIN_LEAD_MIN = 5.0
 RLS_LUNCH_MAX_LEAD_MIN = 55.0
+V23_BLEED_WINDOW_MIN = 20.0
+V23_BLEED_EMERGENCY_HEAT_ERR_K = 1.2
+V23_BLEED_TANK_FLOOR_K = 342.0
+V23_BLEED_CAP_FRAC = 0.80
+V23_WEEKEND_DEEP_SETBACK_MIN = 720.0
+V23_WEEKEND_DEEP_SETBACK_DROP_K = 6.0
+V23_WEEKEND_DEEP_SETBACK_FLOOR_MIN_K = 265.0
+V23_COOL_DECAY_DEADBAND_K = 0.05
+V23_COOL_DECAY_MIN_OAT_K = 285.0
 
 
 class TransferPolicy:
@@ -72,11 +81,13 @@ class TransferPolicy:
         config: PolicyConfig | None = None,
         use_rls: bool = True,
         thermal_estimator: ThermalLeadTimeEstimator | None = None,
+        use_v23_bleed: bool | None = None,
     ) -> None:
         self.metadata = building_meta_data
         self.action_spec = action_spec
         self.cfg = config or PolicyConfig()
         self.use_rls = bool(use_rls)
+        self.use_v23_bleed = self.use_rls if use_v23_bleed is None else bool(use_v23_bleed)
 
         self.comfort_temp_window = tuple(float(x) for x in building_meta_data["comfort_temp_window"])
         self.eco_temp_window = tuple(float(x) for x in building_meta_data["eco_temp_window"])
@@ -102,6 +113,7 @@ class TransferPolicy:
         self.idx_comfort_now = field_index.get("comfort_mode_now")
         self.idx_comfort_soon = field_index.get("comfort_mode_soon")
         self.idx_num_occupants = field_index.get("num_occupants")
+        self.hws_temp_sensor_idx = field_index.get("hws_supply_water_temperature_sensor")
         self.hod_sin_index = field_index.get("hod_sin_000")
         self.hod_cos_index = field_index.get("hod_cos_000")
         self.dow_sin_index = field_index.get("dow_sin_000")
@@ -563,7 +575,9 @@ class TransferPolicy:
         return self._economizer_recirculation_from_scalars(oat, inside, u, p_norm)
 
     def _compute_all_zone_bands(
-        self, obs_arr: np.ndarray, mode: SupervisoryMode
+        self,
+        obs_arr: np.ndarray,
+        mode: SupervisoryMode,
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
         """Compute (s_lo, s_hi, lo_eff, hi_eff) across all zones in one vectorized NumPy pass."""
         c_lo, c_hi = self.comfort_temp_window
@@ -614,6 +628,8 @@ class TransferPolicy:
         min_heating_oat: float | None,
         mean_sf: float = 0.0,
         max_heat_global: float = 0.0,
+        tank_bleed_active: bool = False,
+        hws_tank_temp_k: float | None = None,
     ) -> dict[str, Any]:
         c_lo_win = self.comfort_temp_window[0]
         if len(self._all_reheat_idx_arr) > 0:
@@ -625,20 +641,43 @@ class TransferPolicy:
             if 0 <= self.water_discrete_idx < self.n_discrete:
                 discrete[self.water_discrete_idx] = 1
             max_reheat_01 = 0.5 * (max_reheat + 1.0)
-            frac = min(
-                1.0,
-                max(
-                    0.0,
-                    mean_sf / 3.0,
-                    max_reheat_01 * self.cfg.hws_min_frac,
-                    1.0 if max_heat_global > 1.5 else 0.0,
-                ),
-            )
-            if self.water_temp_idx is not None:
-                continuous[self.water_temp_idx] = np.float32(2.0 * frac - 1.0)
+            if tank_bleed_active and max_heat_global <= V23_BLEED_EMERGENCY_HEAT_ERR_K:
+                if hws_tank_temp_k is None or hws_tank_temp_k > V23_BLEED_TANK_FLOOR_K:
+                    # Pure 0 W burner bleed while tank stays above the morning-recovery floor (332 K).
+                    if self.water_temp_idx is not None:
+                        continuous[self.water_temp_idx] = np.float32(-1.0)
+                    t_w_target = (
+                        min(
+                            HWS_RANGE_MIN_K + HWS_RANGE_SPAN_K,
+                            max(HWS_RANGE_MIN_K, hws_tank_temp_k),
+                        )
+                        if hws_tank_temp_k is not None
+                        else 342.0
+                    )
+                else:
+                    # Warm-floor hold (<= 332 K) without 350 K spike so next-morning recovery stays safe.
+                    frac = min(
+                        V23_BLEED_CAP_FRAC,
+                        max(0.0, mean_sf / 3.0, max_reheat_01 * self.cfg.hws_min_frac),
+                    )
+                    if self.water_temp_idx is not None:
+                        continuous[self.water_temp_idx] = np.float32(2.0 * frac - 1.0)
+                    t_w_target = HWS_RANGE_MIN_K + frac * HWS_RANGE_SPAN_K
+            else:
+                frac = min(
+                    1.0,
+                    max(
+                        0.0,
+                        mean_sf / 3.0,
+                        max_reheat_01 * self.cfg.hws_min_frac,
+                        1.0 if max_heat_global > 1.5 else 0.0,
+                    ),
+                )
+                if self.water_temp_idx is not None:
+                    continuous[self.water_temp_idx] = np.float32(2.0 * frac - 1.0)
+                t_w_target = HWS_RANGE_MIN_K + frac * HWS_RANGE_SPAN_K
             if self.water_pressure_idx is not None:
                 eff_oat = min_heating_oat if min_heating_oat is not None else 265.0
-                t_w_target = HWS_RANGE_MIN_K + frac * HWS_RANGE_SPAN_K
                 t_mix_worst = min(295.0, 0.7 * (c_lo_win + 0.5) + 0.3 * eff_oat)
                 c_a_max = AIR_CA_AT_200PA_FULL_D * max_reheat_flow_ratio
                 c_w_req = (
@@ -769,8 +808,10 @@ class TransferPolicy:
                 if oat_v is not None:
                     oat_sum += oat_v
                     oat_cnt += 1
+            mean_oat_val: float | None = None
             if oat_cnt > 0:
                 mean_oat = oat_sum / oat_cnt
+                mean_oat_val = mean_oat
                 self._oat_ema = (
                     mean_oat
                     if self._oat_ema is None
@@ -784,6 +825,10 @@ class TransferPolicy:
                 )
             rls_morning_active = False
             rls_rem_min: float | None = None
+            sched = None
+            weekend_deep_setback = False
+            tank_bleed_active = False
+            hws_tank_temp_k: float | None = None
         else:
             hod_sin = float(obs_arr[self.hod_sin_index]) if self.hod_sin_index is not None else None
             hod_cos = float(obs_arr[self.hod_cos_index]) if self.hod_cos_index is not None else None
@@ -984,10 +1029,43 @@ class TransferPolicy:
                     or (mode == SupervisoryMode.PRE_CONDITIONING and self.precond_steps < 6)
                 )
             is_coast = mode == SupervisoryMode.PRE_DEPARTURE_COAST
+            weekend_deep_setback = bool(
+                self.use_v23_bleed
+                and sched is not None
+                and sched.is_calibrated
+                and sched.minutes_to_open is not None
+                and sched.minutes_to_open > V23_WEEKEND_DEEP_SETBACK_MIN
+            )
+            remaining_min = (
+                (self.supervisor.workday_steps - self.supervisor.steps_in_comfort) * STEP_MINUTES
+                if comfort_now
+                else -1
+            )
+            tank_bleed_active = bool(
+                self.use_v23_bleed
+                and comfort_now
+                and self.supervisor.seen_occupant_today
+                and 0 <= remaining_min <= V23_BLEED_WINDOW_MIN
+            )
+            hws_tank_temp_k: float | None = None
+            if tank_bleed_active and self.hws_temp_sensor_idx is not None:
+                raw_tw = float(obs_arr[self.hws_temp_sensor_idx])
+                if math.isfinite(raw_tw) and 280.0 <= raw_tw <= 380.0:
+                    hws_tank_temp_k = raw_tw
 
             if not all_finite_t:
                 return self._get_action_sparse_fallback(
-                    obs_arr, t_all, ahu_oats, mode, active_hold_mode, active_precond, unocc_frost_mode, is_coast, continuous, discrete
+                    obs_arr,
+                    t_all,
+                    ahu_oats,
+                    mode,
+                    active_hold_mode,
+                    active_precond,
+                    unocc_frost_mode,
+                    is_coast,
+                    continuous,
+                    discrete,
+                    weekend_deep_setback=weekend_deep_setback,
                 )
 
         starts = self._ahu_starts
@@ -1003,10 +1081,16 @@ class TransferPolicy:
             z_min_ahu = np.minimum.reduceat(t_all, starts)
             lo_eff_ne = np.empty(n_ne, dtype=np.float64)
             any_frost = False
+            weekend_floor = max(
+                V23_WEEKEND_DEEP_SETBACK_FLOOR_MIN_K,
+                self.cfg.eco_frost_temp_k - V23_WEEKEND_DEEP_SETBACK_DROP_K,
+            )
             for k in range(n_ne):
                 i = self._nonempty_ahu[k]
                 ctrl = self.ahu_controllers[i]
-                frost_floor = self._frost_floor_from_oat(ahu_oats[i])
+                frost_floor = (
+                    weekend_floor if weekend_deep_setback else self._frost_floor_from_oat(ahu_oats[i])
+                )
                 z_min_i = float(z_min_ahu[k])
                 if self.ahu_frost_active[i]:
                     if (
@@ -1070,6 +1154,18 @@ class TransferPolicy:
         fl_max_cur_z = fl_max_cur_ne[self._zone_ahu_idx]
 
         # Vectorized zone integral updates across all N_z zones at once.
+        ref_oat = (
+            self._oat_ema
+            if (self._oat_ema is not None and math.isfinite(self._oat_ema))
+            else mean_oat_val
+        )
+        warm_cool_regime = bool(
+            self.use_v23_bleed
+            and ref_oat is not None
+            and math.isfinite(ref_oat)
+            and ref_oat > V23_COOL_DECAY_MIN_OAT_K
+        )
+        cool_decay_db = V23_COOL_DECAY_DEADBAND_K if warm_cool_regime else 0.35
         fc = self._zone_cool_int
         fh = self._zone_heat_int
         if unocc_frost_mode:
@@ -1083,8 +1179,8 @@ class TransferPolicy:
             has_cool = cool_err > 0.0
             if active_hold_mode:
                 fc_cand = np.where(
-                    t_all < (hi_eff_all - 0.35),
-                    np.maximum(0.0, fc - 0.05 * ((hi_eff_all - 0.35) - t_all)),
+                    t_all < (hi_eff_all - cool_decay_db),
+                    np.maximum(0.0, fc - 0.05 * ((hi_eff_all - cool_decay_db) - t_all)),
                     fc,
                 )
                 fh_dec = np.maximum(0.0, fh - 0.12 * (t_all - lo_eff_all))
@@ -1191,13 +1287,18 @@ class TransferPolicy:
                     self.ahu_coasting[i] = False
                 else:
                     min_ahu_flow_200 = n_z_arr[k] * MIN_DAMPER_FLOOR * fl_max_200
+                    cool_enter_margin = (
+                        min(COAST_ENTER_MARGIN_K, self.cfg.margin_cool_k)
+                        if self.use_v23_bleed
+                        else COAST_ENTER_MARGIN_K
+                    )
                     if (
                         self.ahu_is_on[i]
                         and self.ahu_state_steps[i] >= MIN_ON_STEPS
                         and cur_p_pa_arr[k] <= 250.0
                         and max_c == 0.0
                         and max_h == 0.0
-                        and min_chr >= COAST_ENTER_MARGIN_K
+                        and min_chr >= cool_enter_margin
                         and min_hhr >= COAST_ENTER_MARGIN_K
                         and ((not any_c and not any_h) or ahu_base_flow[k] < OFF_CYCLE_ENTER_MULT * min_ahu_flow_200)
                     ):
@@ -1237,11 +1338,16 @@ class TransferPolicy:
                 max_signed_cd = float(ahu_max_signed_cool[k])
                 max_fc_a = float(ahu_max_fc_active[k])
                 pi_err = max_c
-                if (oat is not None and oat > hi_band_ref) and max_signed_cd >= -0.35:
+                ahu_cool_decay_db = (
+                    V23_COOL_DECAY_DEADBAND_K
+                    if (self.use_v23_bleed and oat is not None and oat > V23_COOL_DECAY_MIN_OAT_K)
+                    else 0.35
+                )
+                if (oat is not None and oat > hi_band_ref) and max_signed_cd >= -ahu_cool_decay_db:
                     pi_err = max(max_c, 0.35 * min(1.0, max_fc_a / 0.25))
 
                 p_drop = self.cfg.cool_gain * max_c
-                if max_signed_cd < -0.35 and max_c == 0.0:
+                if max_signed_cd < -ahu_cool_decay_db and max_c == 0.0:
                     self.ahu_cool_integral[i] = max(0.0, self.ahu_cool_integral[i] - 0.15)
                 elif pi_err > 0.0:
                     if p_drop + self.ahu_cool_integral[i] < max_drop:
@@ -1490,7 +1596,14 @@ class TransferPolicy:
             mean_sf = float(heat_err.mean()) if self._n_zones > 0 else 0.0
 
         return self._emit_hws_command(
-            continuous, discrete, max_reheat_flow_ratio, min_heating_oat, mean_sf, max_heat_global
+            continuous,
+            discrete,
+            max_reheat_flow_ratio,
+            min_heating_oat,
+            mean_sf,
+            max_heat_global,
+            tank_bleed_active=tank_bleed_active,
+            hws_tank_temp_k=hws_tank_temp_k,
         )
 
     def _get_action_sparse_fallback(
@@ -1505,6 +1618,7 @@ class TransferPolicy:
         is_coast: bool,
         continuous: np.ndarray,
         discrete: np.ndarray,
+        weekend_deep_setback: bool = False,
     ) -> dict[str, Any]:
         """Rare fallback when one or more zone temperature sensors contain NaN/Inf."""
         c_lo_win, c_hi_win = self.comfort_temp_window
@@ -1512,6 +1626,10 @@ class TransferPolicy:
         hws_hyst_k = self.cfg.hws_hyst_k
         max_reheat_flow_ratio = 0.0
         min_heating_oat: float | None = None
+        weekend_floor = max(
+            V23_WEEKEND_DEEP_SETBACK_FLOOR_MIN_K,
+            self.cfg.eco_frost_temp_k - V23_WEEKEND_DEEP_SETBACK_DROP_K,
+        )
 
         for i, ctrl in enumerate(self.ahu_controllers):
             s_idx, e_idx = self._ahu_slices[i]
@@ -1528,7 +1646,9 @@ class TransferPolicy:
             oat = ahu_oats[i]
             t_eval = t_slice[valid]
             if unocc_frost_mode:
-                frost_floor = self._frost_floor_from_oat(oat)
+                frost_floor = (
+                    weekend_floor if weekend_deep_setback else self._frost_floor_from_oat(oat)
+                )
                 z_min = float(t_eval.min())
                 if self.ahu_frost_active[i]:
                     if self.ahu_state_steps[i] >= MIN_ON_STEPS and z_min >= frost_floor + FROST_HYSTERESIS_K:
