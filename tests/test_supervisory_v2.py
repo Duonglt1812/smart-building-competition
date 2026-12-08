@@ -1393,3 +1393,33 @@ if __name__ == "__main__":
     test_v23_early_morning_preserves_comfort_margins()
     test_v23_bleed_false_bit_for_bit_identical_to_v22()
     print("ALL TESTS PASSED!")
+
+
+def test_v23_rls_pulse_documents_previous_action_alignment(monkeypatch) -> None:
+    """Characterize the v2.3 lag so TV1 can correct it with a separate baseline."""
+    env, meta, spec, obs = _load_scenario_policy()
+    try:
+        policy = TransferPolicy(meta, spec)
+        estimator = policy._thermal_estimator
+        assert estimator._forget_lambda == 0.9985
+        assert policy.cfg.rls_forget_lambda == 0.995
+        seen = []
+        monkeypatch.setattr(estimator, "_fit_transition",
+                            lambda features, delta: seen.append((features[2], delta)))
+        impulses = iter((1.0, 0.0, 0.0))
+
+        def record_effort(continuous, discrete):
+            policy._prev_u_heat = next(impulses)
+            policy._prev_u_cool = 0.0
+
+        monkeypatch.setattr(policy, "_record_prev_effort", record_effort)
+        later = obs.copy()
+        later[policy._z_temp_idx] += 0.25 / policy.zone_temp_std
+        policy.get_action(obs)
+        policy.get_action(later)
+        policy.get_action(later)
+        assert len(seen) == 2
+        np.testing.assert_allclose([delta for _, delta in seen], [0.25, 0.0], atol=1e-5)
+        assert [heat for heat, _ in seen] == [0.0, 1.0]
+    finally:
+        env.close()
