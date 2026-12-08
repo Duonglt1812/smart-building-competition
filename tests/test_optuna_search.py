@@ -1,16 +1,18 @@
 """Scoring, restart, and v2.3 configuration regression tests."""
 
 import json
+import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
 
+import numpy as np
 import pytest
 
 optuna = pytest.importorskip(
     "optuna", reason="Install optimization/requirements.txt for Optuna tests"
 )
 
-from optimization import optuna_search, simulator_eval
+from optimization import artifacts, optuna_search, results, simulator_eval, validate
 from optimization.optuna_search import run_study, score_results, search_specs
 from optimization.simulator_eval import QUICK_8, ScenarioResult
 from smart_buildings.baselines.g36_components import PolicyConfig
@@ -67,10 +69,16 @@ def test_simulator_worker_passes_config_to_transfer_policy(monkeypatch):
     config = PolicyConfig(margin_heat_k=0.55)
     config_dir = simulator_eval.TRAIN_ROOT / QUICK_8[0]
     action_spec = object()
-    policy = object()
+    actions = []
+    policy = SimpleNamespace(get_action=lambda obs: actions.append(obs) or {
+        "discrete_action": np.array([1], dtype=np.int32),
+        "continuous_action": np.array([0], dtype=np.float32),
+    })
     closed = []
     env = SimpleNamespace(
-        action_spec=lambda: action_spec, close=lambda: closed.append(True)
+        action_spec=lambda: action_spec, close=lambda: closed.append(True),
+        step=lambda action: (None, -0.02, False, False, {}),
+        reward_components=[{"normalized_productivity_regret": -0.01}],
     )
 
     def load_environment(path):
@@ -84,8 +92,9 @@ def test_simulator_worker_passes_config_to_transfer_policy(monkeypatch):
         return policy
 
     def run(env, tracker, actual_policy, steps):
-        assert actual_policy is policy
         assert tracker is env
+        tracker.step(actual_policy("observation"))
+        assert actions == ["observation"]
         assert env.metrics_path is None
         assert env._occupancy_normalization_constant == 125.0
         assert steps == 10
@@ -103,6 +112,10 @@ def test_simulator_worker_passes_config_to_transfer_policy(monkeypatch):
     result = simulator_eval._run_scenario(QUICK_8[0], config, 10)
     assert (result.total_reward, result.total_steps) == (-0.2, 10)
     assert closed == [True]
+    policy.get_action = lambda obs: {"discrete_action": [float("inf")], "continuous_action": [0]}
+    with pytest.raises(ValueError, match="invalid discrete action"):
+        simulator_eval._run_scenario(QUICK_8[0], config, 10)
+    assert closed == [True, True]
 
 
 def test_resumes_to_total_and_reproduces_uninterrupted_candidates(tmp_path):
@@ -170,14 +183,15 @@ def test_failed_trial_kept_out_of_results_and_baseline_can_retry(tmp_path):
     def shortened(config, scenario_ids, steps):
         return {"test/scenario": ScenarioResult(-0.1, steps - 1, 0.1)}
 
-    with pytest.raises(ValueError, match="expected 10 steps, got 9"):
-        run_study(shortened, tmp_path, ("test/scenario",), steps=10, trials=1)
+    with pytest.raises(RuntimeError, match="expected 10 steps, got 9"):
+        run_study(shortened, tmp_path, ("test/scenario",), steps=10, trials=1, max_failures=2)
     assert _study(tmp_path)["trials"][0]["state"] == "FAIL"
     assert not (tmp_path / "best_config.json").exists()
 
     run_study(_evaluate, tmp_path, ("test/scenario",), steps=10, trials=1)
-    failed, baseline = _study(tmp_path)["trials"]
-    assert failed["state"] == "FAIL"
+    failed, failed_again, baseline = _study(tmp_path)["trials"]
+    assert failed["state"] == failed_again["state"] == "FAIL"
+    assert "ValueError" in failed["traceback"]
     assert baseline["state"] == "COMPLETE"
     assert baseline["config"] == PolicyConfig().to_dict()
 
@@ -188,8 +202,238 @@ def test_failed_trial_kept_out_of_results_and_baseline_can_retry(tmp_path):
         {},
         {"wrong/scenario": ScenarioResult(-1.0, 10, 0.0)},
         {"test/scenario": ScenarioResult(float("nan"), 10, 0.0)},
+        {"test/scenario": ScenarioResult(float("inf"), 10, 0.0)},
+        {"test/scenario": ScenarioResult(-0.1, 10, float("inf"))},
     ],
 )
 def test_invalid_evaluation_data_cannot_be_scored(result):
     with pytest.raises(ValueError):
         score_results(result, ("test/scenario",), 10)
+
+def test_strict_config_serialization_and_schema():
+    config = PolicyConfig()
+    payload = json.loads(json.dumps(config.to_dict()))
+    assert optuna_search.load_config(payload) == config
+    specs = config.optuna_specs()
+    assert len(specs) == 20
+    assert len({row.group for row in specs}) == 16
+    assert len(payload) == 24
+    for change in (
+        {"extra": 42},
+        {"holiday_grace_min": 36.0},
+        {"ramp_safety_factor": 2.0},
+        {"ramp_safety_factor": float("nan")},
+        {"margin_heat_k": True},
+    ):
+        with pytest.raises(ValueError):
+            optuna_search.load_config({**payload, **change})
+
+
+def test_scenario_manifest_hashes_seeds_and_train_only():
+    folders = simulator_eval.training_folders(QUICK_8)
+    assert len({key.split("/")[0] for key in folders}) == 6
+    manifest = simulator_eval.scenario_manifest(folders)
+    assert [row["scenario_id"] for row in manifest] == list(QUICK_8)
+    assert all(row["simulator_seeds"]["occupancy"] == 17321 for row in manifest)
+    assert all("weather_csv" in row["files_sha256"] for row in manifest)
+    with pytest.raises(ValueError, match="Unknown IDs"):
+        simulator_eval.training_folders(("building_0601/minneapolis_1",))
+
+
+def test_resume_rejects_seed_code_manifest_and_other_launcher(tmp_path, monkeypatch):
+    run_study(_evaluate, tmp_path, ("test/scenario",), steps=10, trials=1)
+    previous = _study(tmp_path)
+    with pytest.raises(ValueError, match="settings differ"):
+        run_study(_evaluate, tmp_path, ("test/scenario",), steps=10, trials=1, seed=43)
+    with pytest.raises(ValueError, match="settings differ"):
+        run_study(_evaluate, tmp_path, ("test/another",), steps=10, trials=1)
+
+    with sqlite3.connect(tmp_path / "launcher.sqlite3") as lock:
+        lock.execute("BEGIN EXCLUSIVE")
+        with pytest.raises(RuntimeError, match="Could not lock"):
+            run_study(_evaluate, tmp_path, ("test/scenario",), steps=10, trials=1)
+
+    monkeypatch.setattr(optuna_search, "_git_provenance", lambda: {"commit": "other"})
+    with pytest.raises(ValueError, match="settings differ"):
+        run_study(_evaluate, tmp_path, ("test/scenario",), steps=10, trials=1)
+    assert _study(tmp_path) == previous
+
+
+def test_resumes_stale_running_with_and_without_saved_results(tmp_path):
+    ids = ("test/scenario",)
+    run_study(_evaluate, tmp_path, ids, steps=10, trials=1)
+    with artifacts.study_storage(tmp_path) as storage:
+        study = optuna.load_study(study_name="transfer-v23-tpe", storage=storage)
+        stale = study.ask()
+        stored = study.ask()
+        stored_config = PolicyConfig(margin_heat_k=0.5)
+        stored.set_user_attr("config", stored_config.to_dict())
+        stored.set_user_attr("metrics", score_results(_evaluate(stored_config, ids, 10), ids, 10))
+    run_study(_evaluate, tmp_path, ids, steps=10, trials=2)
+    _, failed, recovered = _study(tmp_path)["trials"]
+    assert (failed["number"], failed["state"]) == (stale.number, "FAIL")
+    assert "Launcher stopped" in failed["error"]
+    assert (recovered["number"], recovered["state"]) == (stored.number, "COMPLETE")
+    assert recovered["config"] == stored_config.to_dict()
+
+
+def test_cma_joint_sampling_and_resume_across_generation(tmp_path):
+    ids = ("test/scenario",)
+    tpe, cma, uninterrupted = [tmp_path / name for name in ("tpe", "cma", "full")]
+    run_study(_evaluate, tpe, ids, steps=10, trials=6)
+    with pytest.raises(ValueError, match="same experiment fingerprint"):
+        run_study(_evaluate, cma, ids, steps=11, trials=1, sampler="cmaes", tpe_source=tpe)
+    run_study(_evaluate, cma, ids, steps=10, trials=4, sampler="cmaes", tpe_source=tpe)
+    run_study(_evaluate, cma, ids, steps=10, trials=16, sampler="cmaes")
+    run_study(_evaluate, uninterrupted, ids, steps=10, trials=16, sampler="cmaes", tpe_source=tpe)
+    data = _study(cma)
+    tpe_best = artifacts.best_trial(_study(tpe))
+    assert data["settings"]["cmaes"]["center"] == tpe_best["params"]
+    assert data["settings"]["cmaes"]["sigma"] == 0.15
+    assert [row["params"] for row in data["trials"]] == [
+        row["params"] for row in _study(uninterrupted)["trials"]
+    ]
+    assert {row["cma_generation"] for row in data["trials"]} == {0, 1}
+    assert all(set(row["params"]) == {spec.name for spec in search_specs()} for row in data["trials"])
+    assert all(type(row["params"]["coast_window_min"]) is int for row in data["trials"])
+    for row in data["trials"]:
+        optuna_search.load_config(row["config"])
+        assert len(row["cma_vector"]) == 17
+
+
+def test_top8_exports_and_analysis_use_compatible_completed_trials(tmp_path):
+    ids = ("test/scenario",)
+    tpe, cma = tmp_path / "tpe", tmp_path / "cma"
+    run_study(_evaluate, tpe, ids, steps=10, trials=6)
+    run_study(_evaluate, cma, ids, steps=10, trials=6, sampler="cmaes", tpe_source=tpe)
+    studies = results.load_matching_studies([tpe, cma / "study.json"])
+    target = tmp_path / "top"
+    bundle = results.export_top(studies, target)
+    assert len(bundle["candidates"]) == 8
+    assert {row["sampler"] for row in bundle["candidates"]} == {"tpe", "cmaes"}
+    assert len({artifacts.fingerprint(row["trial"]["config"]) for row in bundle["candidates"]}) == 8
+    assert artifacts.read_json(target / "baseline_config.json") == PolicyConfig().to_dict()
+    assert all(row["trial"]["config"] == artifacts.read_json(target / row["config_file"])
+               for row in bundle["candidates"])
+    assert (target / "ranking.csv").is_file()
+
+    plots = tmp_path / "plots"
+    results.plot_results(studies, plots)
+    from PIL import Image
+
+    with Image.open(plots / "history.png") as image:
+        assert image.info["dpi"] == pytest.approx((300, 300), abs=0.01)
+    assert (plots / "climate_losses.csv").is_file()
+
+    other = tmp_path / "other"
+    run_study(_evaluate, other, ids, steps=20, trials=1)
+    with pytest.raises(ValueError, match="same experiment fingerprint"):
+        results.load_matching_studies([tpe, other])
+
+
+def test_holdout_adapter_requires_twelve_explicit_disjoint_scenarios(tmp_path):
+    path = tmp_path / "manifest.json"
+    entries = [{"scenario_id": f"holdout_{n}/minneapolis_1", "directory": f"building_{n}/minneapolis_1"}
+               for n in range(12)]
+    artifacts.write_json(path, {"scenarios": entries})
+    assert len(validate.holdout_folders(path)) == 12
+    entries[0]["scenario_id"] = QUICK_8[0]
+    artifacts.write_json(path, {"scenarios": entries})
+    with pytest.raises(ValueError, match="Train scenario"):
+        validate.holdout_folders(path)
+
+
+def test_multiple_tpe_seeds_keep_distinct_trials_configs_and_plot_history(tmp_path, capsys):
+    first, second = tmp_path / "first", tmp_path / "second"
+    ids = ("test/scenario",)
+    run_study(_evaluate, first, ids, steps=10, trials=6, seed=42)
+    run_study(_evaluate, second, ids, steps=10, trials=6, seed=43)
+    studies = results.load_matching_studies([first, second])
+    rows = results.complete_trials(studies)
+    assert len(rows) == 12
+    assert len({(row["study_label"], row["number"]) for row in rows}) == 12
+    bundle = results.export_top(studies, tmp_path / "top")
+    assert len(bundle["sources"]) == 2
+    files = [row["config_file"] for row in bundle["candidates"]]
+    assert len(files) == len(set(files)) == 8
+    assert all(
+        artifacts.read_json(tmp_path / "top" / row["config_file"]) == row["trial"]["config"]
+        for row in bundle["candidates"]
+    )
+    results.plot_results(studies, tmp_path / "plots")
+    import csv
+
+    with (tmp_path / "plots" / "history.csv").open(newline="", encoding="utf-8") as stream:
+        history = list(csv.DictReader(stream))
+    assert {row["sampler"] for row in history} == {"tpe_seed42", "tpe_seed43"}
+    assert all(int(row["completed"]) <= 6 for row in history)
+    capsys.readouterr()
+    results.main(["best-source", str(first), str(second)])
+    source = Path(capsys.readouterr().out.strip())
+    expected = min(zip((first, second), studies), key=lambda pair: artifacts.best_trial(pair[1])["objective"])[0]
+    assert source == expected.resolve()
+    with pytest.raises(ValueError, match="distinct sampler and seed"):
+        results.load_matching_studies([first, first / "study.json"])
+
+
+def test_ctrl_c_persists_failed_attempt_and_allows_baseline_retry(tmp_path):
+    def interrupted(config, scenario_ids, steps):
+        raise KeyboardInterrupt
+
+    with pytest.raises(KeyboardInterrupt):
+        run_study(interrupted, tmp_path, ("test/scenario",), steps=10, trials=1)
+    failed = _study(tmp_path)["trials"][0]
+    assert failed["state"] == "FAIL"
+    assert "KeyboardInterrupt" in failed["error"]
+    assert failed["config"] == PolicyConfig().to_dict()
+    assert (tmp_path / "trial_0000" / "result.json").is_file()
+    run_study(_evaluate, tmp_path, ("test/scenario",), steps=10, trials=1)
+    assert [row["state"] for row in _study(tmp_path)["trials"]] == ["FAIL", "COMPLETE"]
+
+
+def test_ctrl_c_terminates_worker_processes_before_executor_shutdown(monkeypatch):
+    calls = []
+    active = SimpleNamespace(
+        is_alive=lambda: True, terminate=lambda: calls.append("terminate")
+    )
+    finished = SimpleNamespace(
+        is_alive=lambda: False, terminate=lambda: pytest.fail("Terminated finished worker")
+    )
+    executor = SimpleNamespace(
+        _processes={1: active, 2: finished},
+        shutdown=lambda **kwargs: calls.append(("shutdown", kwargs)),
+    )
+    monkeypatch.setattr(simulator_eval, "ProcessPoolExecutor", lambda **kwargs: executor)
+    with pytest.raises(KeyboardInterrupt):
+        with simulator_eval.make_executor(2, 2):
+            raise KeyboardInterrupt
+    assert calls == ["terminate", ("shutdown", {"wait": True, "cancel_futures": True})]
+
+
+@pytest.mark.parametrize("saved_aggregate", [False, True])
+def test_restart_revalidates_steps_and_recovers_complete_worker_files(tmp_path, saved_aggregate):
+    ids = ("test/scenario",)
+    config = PolicyConfig(margin_heat_k=0.5)
+    run_study(_evaluate, tmp_path, ids, steps=10, trials=1)
+    with artifacts.study_storage(tmp_path) as storage:
+        study = optuna.load_study(study_name="transfer-v23-tpe", storage=storage)
+        stale = study.ask()
+        stale.set_user_attr("config", config.to_dict())
+        if saved_aggregate:
+            metrics = score_results(_evaluate(config, ids, 9), ids, 9)
+            stale.set_user_attr("metrics", metrics)
+        else:
+            worker_dir = tmp_path / f"trial_{stale.number:04d}" / "scenarios"
+            worker_dir.mkdir(parents=True)
+            artifacts.write_json(worker_dir / "00.json", {
+                "scenario_id": ids[0], "total_reward": -5.0,
+                "total_steps": 10, "elapsed_seconds": 0.1,
+            })
+    run_study(_evaluate, tmp_path, ids, steps=10, trials=2)
+    recovered = _study(tmp_path)["trials"][stale.number]
+    if saved_aggregate:
+        assert recovered["state"] == "FAIL"
+        assert "expected 10 steps, got 9" in recovered["error"]
+    else:
+        assert recovered["state"] == "COMPLETE"
+        assert recovered["objective"] == pytest.approx(0.625)

@@ -1,27 +1,26 @@
-"""Tune the v2.3 transfer controller on Train with TPE and a CVaR objective."""
+"""Tune the v2.3 transfer controller on Train with TPE and CMA-ES."""
 
 from __future__ import annotations
 
 import argparse
-import json
 import math
 import platform
 import sqlite3
 import subprocess
+import traceback
 from collections.abc import Callable, Mapping, Sequence
-from concurrent.futures import ProcessPoolExecutor
 from contextlib import closing
 from dataclasses import asdict, replace
 from hashlib import sha256
-from multiprocessing import get_context
+from importlib.metadata import version
 from pathlib import Path
 from time import perf_counter
 
-import numpy as np
 import optuna
 from optuna.trial import TrialState
 
-from optimization import simulator_eval
+from optimization import artifacts, simulator_eval
+from optimization.cma_sampler import WarmCmaSampler
 from optimization.simulator_eval import QUICK_8, ScenarioResult
 from smart_buildings.baselines.g36_components import (
     POLICY_CONFIG_SCHEMA_VERSION,
@@ -29,12 +28,11 @@ from smart_buildings.baselines.g36_components import (
     PolicyConfig,
 )
 
-_STUDY_NAME = "transfer-v23"
 _STARTUP_TRIALS = 3
 _INACTIVE_V23 = {
-    "damper_full_k",  # Stored in zone metadata; airflow math uses other inputs.
-    "reheat_expand_thresh",  # No controller read.
-    "rls_forget_lambda",  # The built-in estimator uses 0.9985.
+    "damper_full_k": "stored in zone metadata only",
+    "reheat_expand_thresh": "no controller read",
+    "rls_forget_lambda": "the built-in estimator uses 0.9985",
 }
 Evaluator = Callable[[PolicyConfig, tuple[str, ...], int], Mapping[str, ScenarioResult]]
 
@@ -66,6 +64,8 @@ def score_results(
             )
         if not math.isfinite(result.total_reward):
             raise ValueError(f"{name}: expected a finite reward")
+        if not math.isfinite(result.elapsed_seconds) or result.elapsed_seconds < 0:
+            raise ValueError(f"{name}: invalid runtime")
         scenarios[name] = {
             **asdict(result),
             "loss": abs(result.total_reward / steps),
@@ -79,164 +79,205 @@ def score_results(
         tail_sum += (tail_count - whole) * losses[whole]
     mean_loss = math.fsum(losses) / len(losses)
     cvar_20 = tail_sum / tail_count
+    value = mean_loss + 0.25 * cvar_20
+    if not math.isfinite(value):
+        raise ValueError("Expected a finite objective")
     return {
         "mean_loss": mean_loss,
         "cvar_20": cvar_20,
-        "value": mean_loss + 0.25 * cvar_20,
+        "value": value,
         "scenarios": scenarios,
     }
 
 
-def _git_provenance() -> dict[str, str]:
-    def git(*args: str) -> bytes:
-        return subprocess.check_output(("git", *args), cwd=simulator_eval.REPO_ROOT)
+def load_config(data: dict) -> PolicyConfig:
+    """Validate the whole handoff before PolicyConfig.from_dict filters keys."""
+    default = PolicyConfig().to_dict()
+    if not isinstance(data, dict) or data.keys() != default.keys():
+        raise ValueError("Expected exactly the 24 PolicyConfig fields")
+    for name, value in data.items():
+        expected = type(default[name])
+        types = (int,) if expected is int else (int, float)
+        if type(value) not in types or not math.isfinite(value):
+            raise ValueError(f"Invalid PolicyConfig.{name}: expected a finite {expected.__name__}")
+    config = PolicyConfig.from_dict(data)
+    config.validate_optuna_bounds()
+    return config
 
-    digest = sha256(git("diff", "--binary", "HEAD", "--", "smart_buildings"))
-    for module in (Path(__file__), Path(simulator_eval.__file__)):
-        digest.update(sha256(module.read_bytes()).digest())
+
+def _git_provenance() -> dict:
+    root = simulator_eval.REPO_ROOT
+
+    def git(*args: str) -> str:
+        return subprocess.check_output(("git", *args), cwd=root, text=True).strip()
+
+    # Include working-tree files so uncommitted executable edits also invalidate resume.
+    sources = list((root / "smart_buildings").rglob("*.py"))
+    sources += [
+        root / "optimization" / name
+        for name in ("optuna_search.py", "simulator_eval.py", "artifacts.py", "cma_sampler.py")
+    ]
+    hashes = {
+        path.relative_to(root).as_posix(): sha256(path.read_bytes()).hexdigest()
+        for path in sources
+    }
     return {
-        "commit": git("rev-parse", "HEAD").decode().strip(),
-        "evaluation_source_sha256": digest.hexdigest(),
+        "baseline_sha": git("rev-parse", "v2.3^{commit}"),
+        "baseline_gate_a": "provisional",
+        "execution_commit": git("rev-parse", "HEAD"),
+        "evaluation_source_sha256": artifacts.fingerprint(hashes),
+        "runtime": {
+            "python": platform.python_version(),
+            "platform": platform.system(),
+            "machine": platform.machine(),
+            "packages": {name: version(name) for name in (
+                "numpy", "pandas", "scipy", "numba", "llvmlite", "gin-config",
+                "gymnasium", "holidays", "optuna", "sqlalchemy", "pyyaml",
+                "protobuf", "pytz", "opencv-python", "absl-py", "scikit-learn",
+            )},
+        },
     }
 
 
-def _write_json(path: Path, data: dict) -> None:
-    temporary = path.with_suffix(".tmp")
-    temporary.write_text(
-        json.dumps(data, indent=2, allow_nan=False) + "\n", encoding="utf-8"
-    )
-    temporary.replace(path)
-
-
-def _export(study: optuna.Study, output: Path, settings: dict) -> None:
-    trials = study.get_trials(deepcopy=False)
-    completed = [trial for trial in trials if trial.state == TrialState.COMPLETE]
-    best = min(completed, key=lambda trial: (trial.value, trial.number), default=None)
-    if best is not None:
-        _write_json(output / "best_config.json", best.user_attrs["config"])
-
-    _write_json(
-        output / "study.json",
-        {
-            "study_name": study.study_name,
-            "settings": settings,
-            "best_trial": best.number if best is not None else None,
-            "trials": [
-                {
-                    "number": trial.number,
-                    "state": trial.state.name,
-                    "params": trial.params,
-                    "started_at": trial.datetime_start.isoformat()
-                    if trial.datetime_start
-                    else None,
-                    "completed_at": trial.datetime_complete.isoformat()
-                    if trial.datetime_complete
-                    else None,
-                    **trial.user_attrs,
-                }
-                for trial in trials
-            ],
-        },
-    )
-
-
-def _optimize(evaluate: Evaluator, output: Path, settings: dict, target: int) -> None:
-    storage = optuna.storages.RDBStorage(
-        url=f"sqlite:///{(output / 'study.sqlite3').as_posix()}"
-    )
-    if any(study.study_name != _STUDY_NAME for study in storage.get_all_studies()):
-        storage.remove_session()
-        raise ValueError(
-            "Output directory contains another study. Use a new output directory."
-        )
-    study = optuna.create_study(
-        study_name=_STUDY_NAME,
-        storage=storage,
-        direction="minimize",
-        load_if_exists=True,
-    )
-
-    saved = study.user_attrs.get("settings")
-    if saved != settings:
-        if saved is not None or study.get_trials(deepcopy=False):
-            storage.remove_session()
-            raise ValueError("Study settings differ. Use a new output directory.")
-        study.set_user_attr("settings", settings)
-
+def _recover_running(study: optuna.Study, output: Path, scenario_ids: tuple[str, ...], steps: int) -> None:
     for trial in study.get_trials(deepcopy=False, states=(TrialState.RUNNING,)):
-        study.tell(trial.number, state=TrialState.FAIL)
+        partial = artifacts.scenario_records(output / f"trial_{trial.number:04d}")
+        try:
+            load_config(trial.user_attrs["config"])
+            saved_metrics = trial.user_attrs.get("metrics")
+            records = saved_metrics["scenarios"] if saved_metrics is not None else partial
+            if any("error" in row for row in records.values()):
+                raise ValueError("One or more scenario workers failed")
+            results = {
+                name: ScenarioResult(**{key: value for key, value in row.items() if key != "loss"})
+                for name, row in records.items()
+            }
+            # Recheck both aggregate metrics and per-worker recovery files before
+            # promoting a trial interrupted between evaluation and study.tell().
+            metrics = score_results(results, scenario_ids, steps)
+        except (KeyError, TypeError, ValueError) as exc:
+            study._storage.set_trial_user_attr(
+                trial._trial_id, "error", f"Launcher stopped before the trial completed: {exc}"
+            )
+            study._storage.set_trial_user_attr(trial._trial_id, "scenario_progress", partial)
+            study.tell(trial.number, state=TrialState.FAIL)
+        else:
+            study._storage.set_trial_user_attr(trial._trial_id, "metrics", metrics)
+            study.tell(trial.number, metrics["value"])
 
+
+def _cma_settings(source: Path, experiment_sha: str, sigma: float) -> dict:
+    data = artifacts.load_snapshot(source)
+    settings = data["settings"]
+    if settings["sampler"] != "tpe" or settings["experiment_sha256"] != experiment_sha:
+        raise ValueError("CMA-ES requires a TPE source with the same experiment fingerprint")
+    best = artifacts.best_trial(data)
+    if best is None:
+        raise ValueError("CMA-ES needs at least one COMPLETE TPE trial")
+    return {
+        "center": {
+            spec.name: best["params"][spec.name] for spec in search_specs()
+            if spec.low != spec.high
+        },
+        "sigma": sigma,
+        "method": "cmaes.CMAwM",
+        "cmaes_version": version("cmaes"),
+        "tpe_trial_number": best["number"],
+        "tpe_objective": best["objective"],
+        "tpe_sampler_seed": settings["sampler_seed"],
+    }
+
+
+class TrialEvaluationError(RuntimeError):
+    """A recorded attempt failed without invalidating the study."""
+
+
+def _run_trials(study, evaluate, output, settings, target, max_failures):
+    experiment = settings["experiment"]
+    scenario_ids = tuple(experiment["scenario_ids"])
+    steps = experiment["steps"]
     specs = search_specs()
     default = PolicyConfig()
-    default.validate_optuna_bounds()
-    if not study.get_trials(
-        deepcopy=False, states=(TrialState.COMPLETE, TrialState.WAITING)
-    ):
-        study.enqueue_trial({spec.name: getattr(default, spec.name) for spec in specs})
-
-    scenario_ids = tuple(settings["scenario_ids"])
-    steps = settings["steps"]
+    sampler_seed = settings["sampler_seed"]
+    _recover_running(study, output, scenario_ids, steps)
 
     def objective(trial: optuna.Trial) -> float:
-        sampled = {}
-        for spec in specs:
-            if spec.kind == "int":
-                sampled[spec.name] = trial.suggest_int(
-                    spec.name, int(spec.low), int(spec.high)
-                )
-            else:
-                sampled[spec.name] = trial.suggest_float(spec.name, spec.low, spec.high)
-
-        config = replace(default, **sampled)
-        config.validate_optuna_bounds()
-        trial.set_user_attr("config", config.to_dict())
-        trial.set_user_attr("is_default_config", config == default)
+        started = perf_counter()
         trial_dir = output / f"trial_{trial.number:04d}"
         trial_dir.mkdir()
-        started = perf_counter()
-        print(
-            f"Trial {trial.number}: {len(scenario_ids)} scenarios x {steps} steps",
-            flush=True,
-        )
         try:
-            metrics = score_results(
-                evaluate(config, scenario_ids, steps), scenario_ids, steps
-            )
+            trial.set_user_attr("proposal_seed", (sampler_seed + trial.number) % (2**32))
+            sampled = {}
+            for spec in specs:
+                if spec.kind == "int":
+                    sampled[spec.name] = trial.suggest_int(spec.name, int(spec.low), int(spec.high))
+                else:
+                    sampled[spec.name] = trial.suggest_float(spec.name, spec.low, spec.high)
+            config = replace(default, **sampled)
+            config.validate_optuna_bounds()
+            trial.set_user_attr("config", config.to_dict())
+            trial.set_user_attr("is_default_config", config == default)
+            if isinstance(study.sampler, WarmCmaSampler):
+                for name, value in study.sampler.proposal.items():
+                    trial.set_user_attr(name, value)
+            print(f"Trial {trial.number}: {len(scenario_ids)} scenarios x {steps} steps", flush=True)
+            if isinstance(evaluate, simulator_eval.SimulatorEvaluator):
+                results = evaluate(config, scenario_ids, steps, trial_dir)
+            else:
+                results = evaluate(config, scenario_ids, steps)
+            metrics = score_results(results, scenario_ids, steps)
             trial.set_user_attr("metrics", metrics)
-            _write_json(
-                trial_dir / "result.json",
-                {"config": config.to_dict(), **metrics},
-            )
             return metrics["value"]
-        except Exception as exc:
-            trial.set_user_attr("error", str(exc))
-            raise
+        except (Exception, KeyboardInterrupt) as exc:
+            trial.set_user_attr("error", f"{type(exc).__name__}: {exc}")
+            trial.set_user_attr("traceback", traceback.format_exc())
+            partial = artifacts.scenario_records(trial_dir)
+            if partial:
+                trial.set_user_attr("scenario_progress", partial)
+            if isinstance(exc, KeyboardInterrupt):
+                raise
+            raise TrialEvaluationError(str(exc)) from exc
         finally:
             trial.set_user_attr("elapsed_seconds", perf_counter() - started)
 
+    complete = len(study.get_trials(deepcopy=False, states=(TrialState.COMPLETE,)))
+    failures = successes = 0
+    started = perf_counter()
+    if settings["sampler"] == "cmaes":
+        warm = settings["cmaes"]
+        study.sampler = WarmCmaSampler(specs, warm["center"], warm["sigma"], sampler_seed)
     try:
-        while (
-            len(study.get_trials(deepcopy=False, states=(TrialState.COMPLETE,)))
-            < target
-        ):
-            # Derive each trial's sampler seed from its number. Relaunching the
-            # command continues the same proposal sequence after completed trials.
+        while complete < target:
             trials = study.get_trials(deepcopy=False)
-            waiting = [
-                trial.number for trial in trials if trial.state == TrialState.WAITING
-            ]
-            next_number = waiting[0] if waiting else len(trials)
-            study.sampler = optuna.samplers.TPESampler(
-                seed=(settings["sampler_seed"] + next_number) % (2**32),
-                n_startup_trials=_STARTUP_TRIALS,
+            if settings["sampler"] == "tpe":
+                waiting = next((trial.number for trial in trials if trial.state == TrialState.WAITING), None)
+                if not complete and waiting is None:
+                    study.enqueue_trial({spec.name: getattr(default, spec.name) for spec in specs})
+                    waiting = len(trials)
+                next_number = len(trials) if waiting is None else waiting
+                study.sampler = optuna.samplers.TPESampler(
+                    seed=(sampler_seed + next_number) % (2**32), n_startup_trials=_STARTUP_TRIALS
+                )
+            study.optimize(objective, n_trials=1, catch=(TrialEvaluationError,))
+            last = study.get_trials(deepcopy=False)[-1]
+            artifacts.export_study(study, output, last.number)
+            if last.state == TrialState.COMPLETE:
+                complete += 1
+                successes += 1
+            else:
+                failures += 1
+            elapsed = perf_counter() - started
+            eta = f"{(target - complete) * elapsed / successes:.0f}s" if successes else "pending"
+            best = f"{study.best_value:.9g}" if complete else "pending"
+            print(
+                f"{settings['sampler']}: {complete}/{target} COMPLETE, "
+                f"{failures} failed this run, best={best}, elapsed={elapsed:.1f}s, ETA={eta}",
+                flush=True,
             )
-            study.optimize(objective, n_trials=1)
-            _export(study, output, settings)
+            if failures >= max_failures:
+                raise RuntimeError(f"Reached {max_failures} failed attempts: {last.user_attrs.get('error')}")
     finally:
-        try:
-            _export(study, output, settings)
-        finally:
-            storage.remove_session()
+        artifacts.export_study(study, output)
 
 
 def run_study(
@@ -245,80 +286,122 @@ def run_study(
     scenario_ids: tuple[str, ...],
     *,
     steps: int = 2016,
-    trials: int = 5,
+    trials: int | None = None,
     seed: int = 42,
+    sampler: str = "tpe",
+    tpe_source: Path | None = None,
+    sigma: float = 0.15,
+    max_failures: int = 3,
 ) -> None:
-    """Run or resume up to the requested total of successfully completed trials."""
+    """Run or resume up to a target total of successfully completed trials."""
+    if sampler not in ("tpe", "cmaes"):
+        raise ValueError("Sampler must be tpe or cmaes")
+    if trials is None:
+        trials = 200 if sampler == "tpe" else 60
     if not scenario_ids or len(set(scenario_ids)) != len(scenario_ids):
         raise ValueError("Scenario IDs must be nonempty and unique")
-    if steps <= 0 or trials <= 0:
-        raise ValueError("Steps and trial count must be positive")
+    if min(steps, trials, max_failures) <= 0:
+        raise ValueError("Steps, trial count and maximum failures must be positive")
     if not 0 <= seed < 2**32:
         raise ValueError("Seed must be in [0, 2**32)")
+    if not 0 < sigma <= 1 or (sampler == "tpe" and tpe_source is not None):
+        raise ValueError("Use a normalized sigma in (0, 1] and a TPE source only for CMA-ES")
 
     output = output.resolve()
     output.mkdir(parents=True, exist_ok=True)
-    settings = {
+    manifest = getattr(evaluate, "manifest", None)
+    if manifest is None:
+        manifest = [{"scenario_id": scenario_id} for scenario_id in scenario_ids]
+    if [row["scenario_id"] for row in manifest] != list(scenario_ids):
+        raise ValueError("Evaluator manifest does not match the requested scenario order")
+    experiment = {
         "schema": POLICY_CONFIG_SCHEMA_VERSION,
-        "optuna_version": optuna.__version__,
-        "python_version": platform.python_version(),
-        "numpy_version": np.__version__,
         "scenario_ids": list(scenario_ids),
+        "scenario_manifest": manifest,
         "steps": steps,
-        "sampler_seed": seed,
-        "simulator_seed_source": "scenario Gin and simulator component defaults",
-        "sampler_startup_trials": _STARTUP_TRIALS,
-        "objective": "mean_absolute_reward_per_step + 0.25 * cvar_20",
+        "objective": "mean_absolute_reward_per_step + 0.25 * fractional_cvar_20",
         "search_space": [asdict(spec) for spec in search_specs()],
         "default_config": PolicyConfig().to_dict(),
+        "inactive_parameters": _INACTIVE_V23,
+        "controller_flags": {"use_rls": True, "use_v23_bleed": True},
         **_git_provenance(),
     }
-    # A separate SQLite transaction serializes launchers without blocking
-    # Optuna's own database writes. OS locks are released if a launcher exits.
+    settings = {
+        "format_version": artifacts.FORMAT_VERSION,
+        "experiment": experiment,
+        "experiment_sha256": artifacts.fingerprint(experiment),
+        "sampler": sampler,
+        "sampler_seed": seed,
+        "tpe_startup_trials": _STARTUP_TRIALS if sampler == "tpe" else None,
+    }
+    study_name = f"transfer-v23-{sampler}"
+    # Separate SQLite lock permits concurrent readers and is released by the OS on exit.
     with closing(sqlite3.connect(output / "launcher.sqlite3", timeout=0)) as lock:
         try:
             lock.execute("BEGIN EXCLUSIVE")
         except sqlite3.OperationalError as exc:
-            raise RuntimeError(
-                f"Could not lock study directory {output}: {exc}"
-            ) from exc
-        _optimize(evaluate, output, settings, trials)
+            raise RuntimeError(f"Could not lock study directory {output}: {exc}") from exc
+
+        with artifacts.study_storage(output) as storage:
+            names = optuna.study.get_all_study_names(storage)
+            if names and names != [study_name]:
+                raise ValueError("Output directory contains another study. Use a new output directory.")
+            study = optuna.create_study(
+                study_name=study_name, storage=storage, direction="minimize", load_if_exists=True
+            )
+            saved = study.user_attrs.get("settings")
+            if saved is not None:
+                previous = {key: value for key, value in saved.items() if key != "cmaes"}
+                if previous != settings:
+                    raise ValueError("Study settings differ. Use a new output directory.")
+            elif study.get_trials(deepcopy=False):
+                raise ValueError("Study has trials without settings. Use a new output directory.")
+
+            if sampler == "cmaes":
+                if saved is None:
+                    if tpe_source is None:
+                        raise ValueError("A new CMA-ES study requires --tpe-source")
+                    settings["cmaes"] = _cma_settings(tpe_source, settings["experiment_sha256"], sigma)
+                else:
+                    warm = saved["cmaes"]
+                    if sigma != warm["sigma"] or version("cmaes") != warm["cmaes_version"]:
+                        raise ValueError("Study settings differ for CMA-ES sigma or cmaes version")
+                    if tpe_source is not None and _cma_settings(tpe_source, settings["experiment_sha256"], sigma) != warm:
+                        raise ValueError("TPE warm start differs from the saved CMA-ES center")
+                    settings["cmaes"] = warm
+
+            if saved is None:
+                study.set_user_attr("settings", settings)
+            _run_trials(study, evaluate, output, settings, trials, max_failures)
 
 
 def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--sampler", choices=("tpe", "cmaes"), default="tpe")
+    parser.add_argument("--tpe-source", type=Path, help="Warm-start from a TPE directory or study.json")
+    parser.add_argument("--sigma", type=float, default=0.15, help="CMA-ES initial normalized standard deviation")
     parser.add_argument("--steps", type=int, default=2016)
-    parser.add_argument(
-        "--trials", type=int, default=5, help="Target total COMPLETE trials"
-    )
-    parser.add_argument("--seed", type=int, default=42, help="Optuna sampler seed")
+    parser.add_argument("--trials", type=int, help="Target total COMPLETE trials (TPE 200, CMA-ES 60)")
+    parser.add_argument("--seed", type=int, default=42, help="Optuna sampler seed, separate from Gin seeds")
     parser.add_argument("--workers", type=int, default=4)
-    parser.add_argument(
-        "--scenario",
-        action="append",
-        help="Train scenario ID; repeat to override quick-8",
-    )
+    parser.add_argument("--max-failures", type=int, default=3, help="Failed attempts allowed per launch")
+    parser.add_argument("--scenario", action="append", help="Train scenario ID; repeat to override Quick-8")
     args = parser.parse_args(argv)
-    if args.workers <= 0:
-        parser.error("--workers must be positive")
     scenario_ids = tuple(args.scenario) if args.scenario else QUICK_8
-    unavailable = set(scenario_ids) - simulator_eval.train_scenarios()
-    if unavailable:
-        parser.error(f"Unknown Train scenario IDs: {sorted(unavailable)}")
-    simulator_eval.configure_worker_threads()
-    with ProcessPoolExecutor(
-        max_workers=min(args.workers, len(scenario_ids)),
-        mp_context=get_context("spawn"),
-    ) as executor:
-        run_study(
-            simulator_eval.SimulatorEvaluator(executor),
-            args.output,
-            scenario_ids,
-            steps=args.steps,
-            trials=args.trials,
-            seed=args.seed,
-        )
+    try:
+        folders = simulator_eval.training_folders(scenario_ids)
+        with simulator_eval.make_executor(args.workers, len(scenario_ids)) as executor:
+            run_study(
+                simulator_eval.SimulatorEvaluator(executor, folders),
+                args.output, scenario_ids, steps=args.steps, trials=args.trials,
+                seed=args.seed, sampler=args.sampler, tpe_source=args.tpe_source,
+                sigma=args.sigma, max_failures=args.max_failures,
+            )
+    except (ValueError, RuntimeError, OSError) as exc:
+        parser.exit(1, f"{exc}\n")
+    except KeyboardInterrupt:
+        parser.exit(130, "Interrupted. Resume with the same experiment settings.\n")
 
 
 if __name__ == "__main__":
