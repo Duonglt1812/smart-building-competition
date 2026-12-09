@@ -1,0 +1,1 @@
+version,date,commit_hash,train_30_score,holdout_12_score,public_lb_score,occ_loss,unocc_loss,avg_ms_per_step,est_kaggle_hours,notes
