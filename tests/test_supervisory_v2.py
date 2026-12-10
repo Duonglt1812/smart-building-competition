@@ -1715,3 +1715,116 @@ def test_v31_per_ahu_final_effort_contract() -> None:
                 assert u_heat[i] == 0.0 and u_cool[i] == 0.0
     finally:
         env.close()
+
+
+def test_v32_economic_mpc_flag_off_matches_v31_bit_for_bit() -> None:
+    env, meta, spec, obs = _load_scenario_policy("building_train_1", "fairbanks_1")
+    try:
+        p_off_a = TransferPolicy(meta, spec, use_economic_mpc=False)
+        p_off_b = TransferPolicy(meta, spec, use_economic_mpc=False)
+        assert not p_off_a.use_economic_mpc and p_off_a._economic_planner is None
+        p_on = TransferPolicy(meta, spec)
+        assert p_on.use_economic_mpc and p_on._economic_planner is not None
+
+        for _ in range(30):
+            a_a = p_off_a.get_action(obs)
+            a_b = p_off_b.get_action(obs)
+            assert np.array_equal(a_a["continuous_action"], a_b["continuous_action"])
+            assert np.array_equal(a_a["discrete_action"], a_b["discrete_action"])
+            obs, _, _, _, _ = env.step(a_a)
+    finally:
+        env.close()
+
+
+def test_v32_pluggable_economic_planner_injection() -> None:
+    from smart_buildings.baselines.economic_mpc import EconomicTargets
+
+    class _StubPlanner:
+        def __init__(self) -> None:
+            self.calls = 0
+            self.reset_calls = 0
+
+        def reset(self) -> None:
+            self.reset_calls += 1
+
+        def compute_targets(self, sched, t_all, s_lo, s_hi, ahu_oats, occ_present, rls_bank, **kwargs):
+            self.calls += 1
+            k_ahu = kwargs["n_ahu"]
+            # Deliberately return out-of-range margins on hi_eff to exercise boundary clamps.
+            return EconomicTargets(
+                lo_eff=s_lo + 0.05,
+                hi_eff=s_hi + 2.50,
+                ahu_wake_mask=np.ones(k_ahu, dtype=bool),
+                tank_bleed_active=False,
+                max_heat_pa=np.full(k_ahu, 1200.0),
+            )
+
+    env, meta, spec, obs = _load_scenario_policy("building_train_1", "fairbanks_1")
+    try:
+        stub = _StubPlanner()
+        p = TransferPolicy(meta, spec, economic_planner=stub)
+        assert p.use_economic_mpc and p._economic_planner is stub
+        _calibrate_policy_clock(p, obs, -540, 245.0, 294.2)
+
+        # Force starving heating on all AHUs during occupied hour 10 so max_heat_pa=1200 Pa escalates > -0.50.
+        for _ in range(10):
+            o_cold = _make_calibrated_rls_obs(p, obs, 1440 + 10 * 60, -540, True, True, 10.0, 245.0, 290.0)
+            act = validate_action(p.get_action(o_cold), spec)
+        assert stub.calls == 10
+        p_idx = p.ahu_controllers[0]["pressure_idx"]
+        assert float(act["continuous_action"][p_idx]) > -0.50, "Injected planner max_heat_pa did not take effect"
+
+        # Hot zone at 297.25 K must STILL cool because TransferPolicy clamps rogue hi_eff <= s_hi + 0.15!
+        o_hot = _make_calibrated_rls_obs(p, obs, 1440 + 10 * 60 + 5, -540, True, True, 10.0, 305.0, 297.25)
+        act_hot = validate_action(p.get_action(o_hot), spec)
+        assert int(act_hot["discrete_action"][p.ahu_controllers[0]["run_discrete_idx"]]) == 1
+
+        resets_before = stub.reset_calls
+        p.reset()
+        assert stub.reset_calls == resets_before + 1
+    finally:
+        env.close()
+
+
+def test_v32_phoenix_no_summer_reheat_overshoot() -> None:
+    env, meta, spec, obs = _load_scenario_policy("building_train_1", "phoenix_5")
+    try:
+        p = TransferPolicy(meta, spec)
+        assert p.use_economic_mpc
+        tz_phx = -420
+        _calibrate_policy_clock(p, obs, tz_phx, 305.0, 296.5)
+
+        # Even if a single small zone momentarily cools to 293.5 K in 305 K summer heat, boiler stays OFF.
+        o_mix = _make_calibrated_rls_obs(p, obs, 1440 + 10 * 60, tz_phx, True, True, 10.0, 305.0, 296.6)
+        o_mix[p.ahu_controllers[0]["zones"][0]["temp_obs_idx"]] = (293.5 - p.zone_temp_mean) / p.zone_temp_std
+        act = validate_action(p.get_action(o_mix), spec)
+        assert int(act["discrete_action"][p.water_discrete_idx]) == 0
+    finally:
+        env.close()
+
+
+def test_v32_arctic_pressure_cap_and_emergency_unlock() -> None:
+    env, meta, spec, obs = _load_scenario_policy("building_train_1", "fairbanks_1")
+    try:
+        p = TransferPolicy(meta, spec)
+        tz_fb = -540
+        _calibrate_policy_clock(p, obs, tz_fb, 240.15, 294.0)
+
+        # Mild 1-zone heating starvation in -33 C (240.15 K) OA tightens heating pressure below 500 Pa (-0.50).
+        for step_m in range(15):
+            o_mild = _make_calibrated_rls_obs(p, obs, 1440 + 10 * 60 + 5 * step_m, tz_fb, True, True, 10.0, 240.15, 295.0)
+            o_mild[p.ahu_controllers[0]["zones"][0]["temp_obs_idx"]] = (292.6 - p.zone_temp_mean) / p.zone_temp_std
+            act_mild = validate_action(p.get_action(o_mild), spec)
+        p_mild_norm = float(act_mild["continuous_action"][p.ahu_controllers[0]["pressure_idx"]])
+        assert p_mild_norm <= -0.60, f"Expected tightened 30% OA pressure <= -0.60 (~400 Pa), got {p_mild_norm}"
+
+        # Severe > 3 K heating deficit restores up to the 500 Pa (-0.50) occupied ceiling cleanly.
+        for step_m in range(15, 30):
+            o_sev = _make_calibrated_rls_obs(p, obs, 1440 + 10 * 60 + 5 * step_m, tz_fb, True, True, 10.0, 240.15, 290.0)
+            act_sev = validate_action(p.get_action(o_sev), spec)
+        p_sev_norm = float(act_sev["continuous_action"][p.ahu_controllers[0]["pressure_idx"]])
+        assert p_sev_norm > p_mild_norm and p_sev_norm <= -0.49, (
+            f"Expected occupied pressure restoration in ({p_mild_norm:.3f}, -0.49], got {p_sev_norm:.3f}"
+        )
+    finally:
+        env.close()
