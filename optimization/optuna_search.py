@@ -3,24 +3,25 @@
 from __future__ import annotations
 
 import argparse
+import json
 import math
 import platform
 import sqlite3
 import subprocess
 import traceback
 from collections.abc import Callable, Mapping, Sequence
+from concurrent.futures.process import BrokenProcessPool
 from contextlib import closing
 from dataclasses import asdict, replace
 from hashlib import sha256
-from importlib.metadata import version
+from importlib.metadata import PackageNotFoundError, version
 from pathlib import Path
 from time import perf_counter
+from typing import TYPE_CHECKING
 
-import optuna
-from optuna.trial import TrialState
+import numpy as np
 
 from optimization import artifacts, simulator_eval
-from optimization.cma_sampler import WarmCmaSampler
 from optimization.simulator_eval import QUICK_8, ScenarioResult
 from smart_buildings.baselines.g36_components import (
     POLICY_CONFIG_SCHEMA_VERSION,
@@ -28,13 +29,31 @@ from smart_buildings.baselines.g36_components import (
     PolicyConfig,
 )
 
+if TYPE_CHECKING:
+    import optuna
+
 _STARTUP_TRIALS = 3
+CLIFF_PENALTY_PER_STEP = 0.005
+_FIVE_MIN_STEP_PARAMS = {"coast_window_min", "holiday_grace_min"}
 _INACTIVE_V23 = {
     "damper_full_k": "stored in zone metadata only",
     "reheat_expand_thresh": "no controller read",
-    "rls_forget_lambda": "the built-in estimator uses 0.9985",
+    "rls_forget_lambda": "calibrated at 0.9985 for weekend covariance retention",
+    "lunch_relax_k": "0 LUNCH_VACANCY steps across all 30 Train scenarios",
 }
 Evaluator = Callable[[PolicyConfig, tuple[str, ...], int], Mapping[str, ScenarioResult]]
+
+
+def _derive_trial_seed(sampler_seed: int, trial_number: int) -> int:
+    return int(
+        np.random.SeedSequence([sampler_seed, trial_number]).generate_state(
+            1, dtype=np.uint32
+        )[0]
+    )
+
+
+def _spec_step(spec: ParamSpec) -> int:
+    return 5 if spec.name in _FIVE_MIN_STEP_PARAMS else 1
 
 
 def search_specs() -> tuple[ParamSpec, ...]:
@@ -79,12 +98,16 @@ def score_results(
         tail_sum += (tail_count - whole) * losses[whole]
     mean_loss = math.fsum(losses) / len(losses)
     cvar_20 = tail_sum / tail_count
-    value = mean_loss + 0.25 * cvar_20
+    severe_regret_steps = sum(int(row["severe_regret_steps"]) for row in scenarios.values())
+    raw_value = mean_loss + 0.25 * cvar_20
+    value = raw_value + CLIFF_PENALTY_PER_STEP * severe_regret_steps
     if not math.isfinite(value):
         raise ValueError("Expected a finite objective")
     return {
         "mean_loss": mean_loss,
         "cvar_20": cvar_20,
+        "raw_value": raw_value,
+        "severe_regret_steps": severe_regret_steps,
         "value": value,
         "scenarios": scenarios,
     }
@@ -95,30 +118,53 @@ def load_config(data: dict) -> PolicyConfig:
     default = PolicyConfig().to_dict()
     if not isinstance(data, dict) or data.keys() != default.keys():
         raise ValueError("Expected exactly the 24 PolicyConfig fields")
+    normalized = {}
     for name, value in data.items():
         expected = type(default[name])
         types = (int,) if expected is int else (int, float)
         if type(value) not in types or not math.isfinite(value):
             raise ValueError(f"Invalid PolicyConfig.{name}: expected a finite {expected.__name__}")
-    config = PolicyConfig.from_dict(data)
+        normalized[name] = expected(value)
+    config = PolicyConfig.from_dict(normalized)
     config.validate_optuna_bounds()
     return config
+
+
+def _pkg_version(name: str) -> str:
+    try:
+        return version(name)
+    except PackageNotFoundError:
+        return "not-installed"
 
 
 def _git_provenance() -> dict:
     root = simulator_eval.REPO_ROOT
 
     def git(*args: str) -> str:
-        return subprocess.check_output(("git", *args), cwd=root, text=True).strip()
+        try:
+            return subprocess.check_output(
+                ("git", *args), cwd=root, text=True, stderr=subprocess.PIPE
+            ).strip()
+        except (subprocess.CalledProcessError, FileNotFoundError) as exc:
+            raise RuntimeError(f"Git provenance unavailable ({' '.join(args)}): {exc}") from exc
 
-    # Include working-tree files so uncommitted executable edits also invalidate resume.
-    sources = list((root / "smart_buildings").rglob("*.py"))
+    # Hash LF-normalized tracked sources (+ optimization files) so CRLF or scratch scripts don't break resume.
+    tracked_raw = subprocess.check_output(
+        ("git", "ls-files", "-z", "--", "smart_buildings"), cwd=root
+    )
+    sources = sorted(
+        root / Path(rel.decode("utf-8"))
+        for rel in tracked_raw.split(b"\0")
+        if rel.endswith(b".py") and (root / Path(rel.decode("utf-8"))).is_file()
+    )
     sources += [
         root / "optimization" / name
         for name in ("optuna_search.py", "simulator_eval.py", "artifacts.py", "cma_sampler.py")
     ]
     hashes = {
-        path.relative_to(root).as_posix(): sha256(path.read_bytes()).hexdigest()
+        path.relative_to(root).as_posix(): sha256(
+            path.read_bytes().replace(b"\r\n", b"\n")
+        ).hexdigest()
         for path in sources
     }
     return {
@@ -130,7 +176,7 @@ def _git_provenance() -> dict:
             "python": platform.python_version(),
             "platform": platform.system(),
             "machine": platform.machine(),
-            "packages": {name: version(name) for name in (
+            "packages": {name: _pkg_version(name) for name in (
                 "numpy", "pandas", "scipy", "numba", "llvmlite", "gin-config",
                 "gymnasium", "holidays", "optuna", "sqlalchemy", "pyyaml",
                 "protobuf", "pytz", "opencv-python", "absl-py", "scikit-learn",
@@ -140,9 +186,12 @@ def _git_provenance() -> dict:
 
 
 def _recover_running(study: optuna.Study, output: Path, scenario_ids: tuple[str, ...], steps: int) -> None:
+    from optuna.trial import TrialState
+
     for trial in study.get_trials(deepcopy=False, states=(TrialState.RUNNING,)):
-        partial = artifacts.scenario_records(output / f"trial_{trial.number:04d}")
+        partial: dict = {}
         try:
+            partial = artifacts.scenario_records(output / f"trial_{trial.number:04d}")
             load_config(trial.user_attrs["config"])
             saved_metrics = trial.user_attrs.get("metrics")
             records = saved_metrics["scenarios"] if saved_metrics is not None else partial
@@ -155,13 +204,15 @@ def _recover_running(study: optuna.Study, output: Path, scenario_ids: tuple[str,
             # Recheck both aggregate metrics and per-worker recovery files before
             # promoting a trial interrupted between evaluation and study.tell().
             metrics = score_results(results, scenario_ids, steps)
-        except (KeyError, TypeError, ValueError) as exc:
+        except (json.JSONDecodeError, KeyError, TypeError, ValueError, OSError) as exc:
             study._storage.set_trial_user_attr(
                 trial._trial_id, "error", f"Launcher stopped before the trial completed: {exc}"
             )
             study._storage.set_trial_user_attr(trial._trial_id, "scenario_progress", partial)
             study.tell(trial.number, state=TrialState.FAIL)
         else:
+            recovered_elapsed = sum(float(row.get("elapsed_seconds", 0.0)) for row in records.values())
+            study._storage.set_trial_user_attr(trial._trial_id, "elapsed_seconds", recovered_elapsed)
             study._storage.set_trial_user_attr(trial._trial_id, "metrics", metrics)
             study.tell(trial.number, metrics["value"])
 
@@ -193,6 +244,10 @@ class TrialEvaluationError(RuntimeError):
 
 
 def _run_trials(study, evaluate, output, settings, target, max_failures):
+    import optuna
+    from optuna.trial import TrialState
+    from optimization.cma_sampler import WarmCmaSampler
+
     experiment = settings["experiment"]
     scenario_ids = tuple(experiment["scenario_ids"])
     steps = experiment["steps"]
@@ -204,13 +259,15 @@ def _run_trials(study, evaluate, output, settings, target, max_failures):
     def objective(trial: optuna.Trial) -> float:
         started = perf_counter()
         trial_dir = output / f"trial_{trial.number:04d}"
-        trial_dir.mkdir()
         try:
-            trial.set_user_attr("proposal_seed", (sampler_seed + trial.number) % (2**32))
+            trial_dir.mkdir(exist_ok=True)
+            trial.set_user_attr("proposal_seed", _derive_trial_seed(sampler_seed, trial.number))
             sampled = {}
             for spec in specs:
                 if spec.kind == "int":
-                    sampled[spec.name] = trial.suggest_int(spec.name, int(spec.low), int(spec.high))
+                    sampled[spec.name] = trial.suggest_int(
+                        spec.name, int(spec.low), int(spec.high), step=_spec_step(spec)
+                    )
                 else:
                     sampled[spec.name] = trial.suggest_float(spec.name, spec.low, spec.high)
             config = replace(default, **sampled)
@@ -231,10 +288,13 @@ def _run_trials(study, evaluate, output, settings, target, max_failures):
         except (Exception, KeyboardInterrupt) as exc:
             trial.set_user_attr("error", f"{type(exc).__name__}: {exc}")
             trial.set_user_attr("traceback", traceback.format_exc())
-            partial = artifacts.scenario_records(trial_dir)
+            try:
+                partial = artifacts.scenario_records(trial_dir)
+            except (json.JSONDecodeError, KeyError, TypeError, ValueError, OSError):
+                partial = {}
             if partial:
                 trial.set_user_attr("scenario_progress", partial)
-            if isinstance(exc, KeyboardInterrupt):
+            if isinstance(exc, (KeyboardInterrupt, BrokenProcessPool)):
                 raise
             raise TrialEvaluationError(str(exc)) from exc
         finally:
@@ -256,7 +316,8 @@ def _run_trials(study, evaluate, output, settings, target, max_failures):
                     waiting = len(trials)
                 next_number = len(trials) if waiting is None else waiting
                 study.sampler = optuna.samplers.TPESampler(
-                    seed=(sampler_seed + next_number) % (2**32), n_startup_trials=_STARTUP_TRIALS
+                    seed=_derive_trial_seed(sampler_seed, next_number),
+                    n_startup_trials=_STARTUP_TRIALS,
                 )
             study.optimize(objective, n_trials=1, catch=(TrialEvaluationError,))
             last = study.get_trials(deepcopy=False)[-1]
@@ -294,6 +355,7 @@ def run_study(
     max_failures: int = 3,
 ) -> None:
     """Run or resume up to a target total of successfully completed trials."""
+    import optuna
     if sampler not in ("tpe", "cmaes"):
         raise ValueError("Sampler must be tpe or cmaes")
     if trials is None:

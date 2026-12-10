@@ -46,12 +46,12 @@ def test_fractional_cvar_uses_worst_twenty_percent():
 
 
 def test_search_bounds_and_quick8_match_v23_controller():
-    excluded = {"damper_full_k", "reheat_expand_thresh", "rls_forget_lambda"}
+    excluded = {"damper_full_k", "reheat_expand_thresh", "rls_forget_lambda", "lunch_relax_k"}
     specs = search_specs()
     assert specs == tuple(
         spec for spec in PolicyConfig.optuna_specs() if spec.name not in excluded
     )
-    assert len(specs) == 17
+    assert len(specs) == 16
     assert "ramp_safety_factor" in {spec.name for spec in specs}
     assert {spec.name for spec in specs if spec.kind == "int"} == {
         "holiday_grace_min",
@@ -135,8 +135,10 @@ def test_resumes_to_total_and_reproduces_uninterrupted_candidates(tmp_path):
         assert type(config.holiday_grace_min) is int
         assert type(config.coast_window_min) is int
         assert config.damper_full_k == PolicyConfig().damper_full_k
-        assert config.rls_forget_lambda == PolicyConfig().rls_forget_lambda
+        assert config.lunch_relax_k == PolicyConfig().lunch_relax_k
         assert config.reheat_expand_thresh == PolicyConfig().reheat_expand_thresh
+        assert config.coast_window_min % 5 == 0
+        assert config.holiday_grace_min % 5 == 0
         config.validate_optuna_bounds()
 
     continuous = tmp_path / "continuous"
@@ -296,9 +298,11 @@ def test_cma_joint_sampling_and_resume_across_generation(tmp_path):
     assert {row["cma_generation"] for row in data["trials"]} == {0, 1}
     assert all(set(row["params"]) == {spec.name for spec in search_specs()} for row in data["trials"])
     assert all(type(row["params"]["coast_window_min"]) is int for row in data["trials"])
+    assert all(row["params"]["coast_window_min"] % 5 == 0 for row in data["trials"])
+    assert all(row["params"]["holiday_grace_min"] % 5 == 0 for row in data["trials"])
     for row in data["trials"]:
         optuna_search.load_config(row["config"])
-        assert len(row["cma_vector"]) == 17
+        assert len(row["cma_vector"]) == 16
 
 
 def test_top8_exports_and_analysis_use_compatible_completed_trials(tmp_path):
@@ -332,13 +336,26 @@ def test_top8_exports_and_analysis_use_compatible_completed_trials(tmp_path):
 
 
 def test_holdout_adapter_requires_twelve_explicit_disjoint_scenarios(tmp_path):
+    import shutil
+
     path = tmp_path / "manifest.json"
+    entries_6 = [{"scenario_id": f"holdout_{n}/minneapolis_1", "directory": f"building_{n}/minneapolis_1"}
+                 for n in range(6)]
+    artifacts.write_json(path, {"scenarios": entries_6})
+    assert len(validate.holdout_folders(path)) == 6
     entries = [{"scenario_id": f"holdout_{n}/minneapolis_1", "directory": f"building_{n}/minneapolis_1"}
                for n in range(12)]
     artifacts.write_json(path, {"scenarios": entries})
     assert len(validate.holdout_folders(path)) == 12
     entries[0]["scenario_id"] = QUICK_8[0]
     artifacts.write_json(path, {"scenarios": entries})
+    with pytest.raises(ValueError, match="Train scenario"):
+        validate.holdout_folders(path)
+
+    # Copied Train scenario outside TRAIN_ROOT must be rejected by content signature
+    copied_dir = tmp_path / "copied_train" / "fairbanks_1"
+    shutil.copytree(simulator_eval.TRAIN_ROOT / QUICK_8[0], copied_dir)
+    artifacts.write_json(path, {"scenarios": [{"scenario_id": "fake_copy/fairbanks_1", "directory": str(copied_dir)}]})
     with pytest.raises(ValueError, match="Train scenario"):
         validate.holdout_folders(path)
 
@@ -437,3 +454,96 @@ def test_restart_revalidates_steps_and_recovers_complete_worker_files(tmp_path, 
     else:
         assert recovered["state"] == "COMPLETE"
         assert recovered["objective"] == pytest.approx(0.625)
+        assert recovered["elapsed_seconds"] == pytest.approx(0.1)
+
+
+def test_v30_pipeline_hardening_cliffs_seeds_recovery_and_windows_paths(tmp_path):
+    import datetime
+
+    # 1. score_results aggregates and penalizes severe_regret_steps
+    ids = ("test/s1", "test/s2")
+    clean = {k: ScenarioResult(-0.82, 100, 1.0, severe_regret_steps=0) for k in ids}
+    cliff = {
+        "test/s1": ScenarioResult(-0.80, 100, 1.0, severe_regret_steps=5),
+        "test/s2": ScenarioResult(-0.80, 100, 1.0, severe_regret_steps=0),
+    }
+    assert score_results(cliff, ids, 100)["value"] > score_results(clean, ids, 100)["value"]
+    assert score_results(cliff, ids, 100)["severe_regret_steps"] == 5
+
+    # 2. select_top excludes worse-than-baseline cliff outliers and supports limit=0
+    base = PolicyConfig().to_dict()
+    ss = [
+        {"name": s.name, "low": s.low, "high": s.high, "kind": s.kind}
+        for s in search_specs()
+    ]
+    st = {
+        "study_name": "v30_tpe",
+        "settings": {
+            "sampler": "tpe",
+            "sampler_seed": 42,
+            "experiment_sha256": "abc",
+            "experiment": {"default_config": base, "search_space": ss},
+        },
+        "trials": [
+            {
+                "number": 0, "state": "COMPLETE", "objective": 0.018, "sampler": "tpe",
+                "sampler_seed": 42, "is_default_config": True, "params": base, "config": base,
+                "metrics": {"mean_loss": 0.01, "cvar_20": 0.032, "severe_regret_steps": 0, "scenarios": {}},
+            }
+        ],
+    }
+    for i in range(1, 20):
+        cfg = dict(base)
+        cfg["margin_cool_k"] = 0.25 + 0.001 * i
+        st["trials"].append({
+            "number": i, "state": "COMPLETE", "objective": 0.013 + 0.0001 * i, "sampler": "tpe",
+            "sampler_seed": 42, "is_default_config": False, "params": cfg, "config": cfg,
+            "metrics": {"mean_loss": 0.01, "cvar_20": 0.02, "severe_regret_steps": 0, "scenarios": {}},
+        })
+    for j in range(4):
+        cfg = dict(base)
+        cfg["eco_frost_temp_k"] = 281.5
+        cfg["kp_ahu"] = 0.9 - 0.1 * j
+        st["trials"].append({
+            "number": 30 + j, "state": "COMPLETE", "objective": 0.20 + 0.01 * j, "sampler": "tpe",
+            "sampler_seed": 42, "is_default_config": False, "params": cfg, "config": cfg,
+            "metrics": {"mean_loss": 0.1, "cvar_20": 0.4, "severe_regret_steps": 100, "scenarios": {}},
+        })
+    top = results.select_top([st], limit=8)
+    assert len(top) == 8
+    assert all(results._trial_severe_steps(t) == 0 for t in top)
+    assert results.select_top([st], limit=0) == []
+
+    # 3. Adjacent seeds derive collision-free CMA-ES Gen-0 and TPE proposal seeds
+    cma1, cma2 = tmp_path / "cma1", tmp_path / "cma2"
+    tpe_src = tmp_path / "tpe_src"
+    run_study(_evaluate, tpe_src, ("test/scenario",), steps=10, trials=5, seed=42)
+    run_study(_evaluate, cma1, ("test/scenario",), steps=10, trials=4, seed=142, sampler="cmaes", tpe_source=tpe_src)
+    run_study(_evaluate, cma2, ("test/scenario",), steps=10, trials=4, seed=143, sampler="cmaes", tpe_source=tpe_src)
+    p1 = [t["params"] for t in _study(cma1)["trials"]]
+    p2 = [t["params"] for t in _study(cma2)["trials"]]
+    assert p1[1:] != p2[:-1]
+
+    # 4. _recover_running handles corrupt scenario JSON without crashing
+    t_corrupt = tmp_path / "corrupt"
+    run_study(_evaluate, t_corrupt, ("test/scenario",), steps=10, trials=1)
+    with artifacts.study_storage(t_corrupt) as storage:
+        st_c = optuna.load_study(study_name="transfer-v23-tpe", storage=storage)
+        bad_tr = st_c.ask()
+        bad_tr.set_user_attr("config", base)
+        bad_sc = t_corrupt / f"trial_{bad_tr.number:04d}" / "scenarios"
+        bad_sc.mkdir(parents=True)
+        (bad_sc / "00.json").write_text("{corrupt", encoding="utf-8")
+    run_study(_evaluate, t_corrupt, ("test/scenario",), steps=10, trials=2)
+    assert _study(t_corrupt)["trials"][bad_tr.number]["state"] == "FAIL"
+
+    # 5. _gin_file handles Windows backslashes safely
+    gin_win = 'floor_plan_filepath = "smart_buildings\\training_scenarios\\building_train_1\\fairbanks_1\\floor_plan.npy"\n'
+    assert simulator_eval._gin_file(gin_win, "floor_plan_filepath").name == "floor_plan.npy"
+
+    # 6. load_config canonicalizes int/float hashes
+    c_int = {**base, "precool_tou_delta_k": 0}
+    c_flt = {**base, "precool_tou_delta_k": 0.0}
+    assert artifacts.fingerprint(optuna_search.load_config(c_int).to_dict()) == artifacts.fingerprint(
+        optuna_search.load_config(c_flt).to_dict()
+    )

@@ -9,10 +9,10 @@ from contextlib import contextmanager
 from hashlib import sha256
 from pathlib import Path
 from tempfile import NamedTemporaryFile
+from typing import TYPE_CHECKING
 
-import optuna
-from optuna.trial import TrialState
-from sqlalchemy.engine import URL
+if TYPE_CHECKING:
+    import optuna
 
 FORMAT_VERSION = 1
 
@@ -55,6 +55,9 @@ def write_csv(path: Path, rows: Iterable[dict], fields: list[str]) -> None:
 
 
 def open_storage(output: Path) -> optuna.storages.RDBStorage:
+    import optuna
+    from sqlalchemy.engine import URL
+
     url = URL.create("sqlite", database=str(output.resolve() / "study.sqlite3"))
     return optuna.storages.RDBStorage(url=url.render_as_string())
 
@@ -102,6 +105,8 @@ def trial_record(trial: optuna.trial.FrozenTrial, settings: dict) -> dict:
 
 
 def snapshot(study: optuna.Study) -> dict:
+    from optuna.trial import TrialState
+
     settings = study.user_attrs["settings"]
     trials = study.get_trials(deepcopy=False)
     complete = [trial for trial in trials if trial.state == TrialState.COMPLETE]
@@ -117,6 +122,8 @@ def snapshot(study: optuna.Study) -> dict:
 def load_snapshot(path: Path) -> dict:
     """Read SQLite for live results, or an atomic study.json handed off by TV2."""
     if path.is_dir():
+        import optuna
+
         if not (path / "study.sqlite3").is_file():
             raise ValueError(f"No study.sqlite3 in {path}")
         with study_storage(path) as storage:
@@ -148,6 +155,7 @@ def _csv_row(trial: dict, settings: dict) -> dict:
         )},
         "mean_loss": metrics.get("mean_loss"),
         "cvar_20": metrics.get("cvar_20"),
+        "severe_regret_steps": metrics.get("severe_regret_steps"),
         "total_steps": sum(row["total_steps"] for row in scenarios.values())
         if scenarios else None,
         "sampler_seed": settings["sampler_seed"],
@@ -172,7 +180,12 @@ def export_study(study: optuna.Study, output: Path, latest: int | None = None) -
             path = output / f"trial_{trial['number']:04d}"
             path.mkdir(exist_ok=True)
             if trial["state"] == "FAIL":
-                trial["scenario_progress"] = scenario_records(path)
+                try:
+                    disk_progress = scenario_records(path)
+                except (json.JSONDecodeError, KeyError, TypeError, ValueError, OSError):
+                    disk_progress = {}
+                if disk_progress:
+                    trial["scenario_progress"] = disk_progress
             result_path = path / "result.json"
             if trial["number"] == latest or not result_path.exists():
                 write_json(result_path, {**trial, "settings": settings})

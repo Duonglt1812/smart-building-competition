@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import ast
 import math
 import os
 import re
 import traceback
 from concurrent.futures import Executor, ProcessPoolExecutor, as_completed
+from concurrent.futures.process import BrokenProcessPool
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from hashlib import sha256
@@ -71,7 +71,8 @@ def _gin_file(gin: str, key: str) -> Path:
     value = re.search(rf"^{key}\s*=\s*(['\"][^\n]+?['\"])\s*(?:#.*)?$", gin, re.M)
     if value is None:
         raise ValueError(f"Missing {key} in generated Gin")
-    return (REPO_ROOT / ast.literal_eval(value[1])).resolve()
+    raw = value[1][1:-1].replace("\\", "/")
+    return (REPO_ROOT / raw).resolve()
 
 
 def scenario_manifest(folders: dict[str, Path]) -> list[dict]:
@@ -263,6 +264,8 @@ class SimulatorEvaluator:
                 try:
                     results[scenario_id] = job.result()
                     print(f"  {scenario_id}: {results[scenario_id].total_steps} steps", flush=True)
+                except BrokenProcessPool:
+                    raise
                 except Exception as exc:
                     failures.append(RuntimeError(f"{scenario_id}: {exc}"))
         finally:

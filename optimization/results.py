@@ -9,8 +9,6 @@ from collections import Counter
 from collections.abc import Sequence
 from pathlib import Path
 
-import optuna
-
 from optimization.artifacts import best_trial, fingerprint, load_snapshot, write_csv, write_json
 
 
@@ -39,20 +37,53 @@ def complete_trials(studies: Sequence[dict]) -> list[dict]:
     ]
 
 
+def _trial_severe_steps(trial: dict) -> int:
+    metrics = trial.get("metrics") or {}
+    if "severe_regret_steps" in metrics and metrics["severe_regret_steps"] is not None:
+        return int(metrics["severe_regret_steps"])
+    scenarios = metrics.get("scenarios") or {}
+    return sum(int(row.get("severe_regret_steps", 0)) for row in scenarios.values())
+
+
+def _select_from_pool(
+    pool: list[dict],
+    selected: list[dict],
+    limit: int,
+    distance,
+    thresholds: tuple[float, ...],
+) -> None:
+    for threshold in thresholds:
+        for trial in pool:
+            if len(selected) >= limit:
+                return
+            if trial not in selected and all(distance(trial, prev) >= threshold for prev in selected):
+                selected.append(trial)
+
+
 def select_top(studies: Sequence[dict], limit: int = 8) -> list[dict]:
+    if limit <= 0:
+        return []
     experiment = studies[0]["settings"]["experiment"]
     default = experiment["default_config"]
     specs = [spec for spec in experiment["search_space"] if spec["high"] > spec["low"]]
     unique = {}
-    for trial in sorted(complete_trials(studies), key=_rank_key):
+    all_complete = complete_trials(studies)
+    baseline_row = min((row for row in all_complete if row.get("is_default_config")), key=_rank_key, default=None)
+    for trial in sorted(all_complete, key=_rank_key):
         if trial["config"] != default:
             unique.setdefault(fingerprint(trial["config"]), trial)
     ranked = list(unique.values())
     if not ranked:
         return []
-    selected = ranked[:1]
+
+    zero_cliff = [row for row in ranked if _trial_severe_steps(row) == 0]
+    baseline_obj = baseline_row["objective"] if baseline_row is not None else math.inf
+    safe_pool = [row for row in zero_cliff if row["objective"] <= baseline_obj]
+    primary_pool = safe_pool or zero_cliff or ranked
+
+    selected = primary_pool[:1]
     if limit >= 2:
-        other = next((row for row in ranked if row["sampler"] != selected[0]["sampler"]), None)
+        other = next((row for row in primary_pool if row["sampler"] != selected[0]["sampler"]), None)
         if other is not None:
             selected.append(other)
 
@@ -62,13 +93,20 @@ def select_top(studies: Sequence[dict], limit: int = 8) -> list[dict]:
              / (spec["high"] - spec["low"])) ** 2 for spec in specs
         ))
 
-    for threshold in (0.15, 0.0):
-        for trial in ranked:
-            if len(selected) == limit:
-                return sorted(selected, key=_rank_key)
-            if trial not in selected and all(distance(trial, previous) >= threshold for previous in selected):
-                selected.append(trial)
-    return sorted(selected, key=_rank_key)
+    if safe_pool:
+        quality_cap = min(baseline_obj, safe_pool[0]["objective"] * 1.15)
+        diverse_pool = [row for row in safe_pool if row["objective"] <= quality_cap]
+        _select_from_pool(diverse_pool, selected, limit, distance, (0.15,))
+        _select_from_pool(safe_pool, selected, limit, distance, (0.0,))
+    if len(selected) < limit and zero_cliff:
+        _select_from_pool(zero_cliff, selected, limit, distance, (0.15, 0.0))
+    if len(selected) < limit:
+        cliff_fallback = sorted(
+            [row for row in ranked if _trial_severe_steps(row) > 0],
+            key=lambda row: (_trial_severe_steps(row), _rank_key(row)),
+        )
+        _select_from_pool(cliff_fallback, selected, limit, distance, (0.0,))
+    return sorted(selected[:limit], key=lambda row: (_trial_severe_steps(row) > 0, _rank_key(row)))
 
 
 def _rank_key(trial: dict) -> tuple:
@@ -79,7 +117,8 @@ def _ranking_row(rank: int, trial: dict) -> dict:
     return {
         "rank": rank, "sampler": trial["sampler"], "trial_number": trial["number"],
         "objective": trial["objective"], "mean_loss": trial["metrics"]["mean_loss"],
-        "cvar_20": trial["metrics"]["cvar_20"], "sampler_seed": trial["sampler_seed"],
+        "cvar_20": trial["metrics"]["cvar_20"], "severe_regret_steps": _trial_severe_steps(trial),
+        "sampler_seed": trial["sampler_seed"],
     }
 
 
@@ -95,11 +134,17 @@ def export_top(studies: Sequence[dict], output: Path) -> dict:
     ranked = _ranking_rows(candidates)
     configs = output / "configs"
     configs.mkdir(exist_ok=True)
+    for stale in configs.glob("*.json"):
+        stale.unlink()
     for row, trial in zip(ranked, candidates, strict=True):
         filename = f"{row['sampler']}_seed{row['sampler_seed']}_{row['trial_number']:04d}.json"
         row["config_file"] = f"configs/{filename}"
         write_json(configs / filename, trial["config"])
-    baseline = next((row for row in complete_trials(studies) if row.get("is_default_config")), None)
+    baseline = min(
+        (row for row in complete_trials(studies) if row.get("is_default_config")),
+        key=_rank_key,
+        default=None,
+    )
     write_json(output / "baseline_config.json", experiment["default_config"])
     data = {
         "experiment_sha256": settings["experiment_sha256"],
@@ -112,7 +157,10 @@ def export_top(studies: Sequence[dict], output: Path) -> dict:
         "candidates": [{**row, "trial": trial} for row, trial in zip(ranked, candidates, strict=True)],
     }
     write_json(output / "top8.json", data)
-    fields = ["rank", "sampler", "trial_number", "objective", "mean_loss", "cvar_20", "sampler_seed", "config_file"]
+    fields = [
+        "rank", "sampler", "trial_number", "objective", "mean_loss",
+        "cvar_20", "severe_regret_steps", "sampler_seed", "config_file",
+    ]
     write_csv(output / "ranking.csv", ranked, fields)
     return data
 
@@ -120,6 +168,7 @@ def export_top(studies: Sequence[dict], output: Path) -> dict:
 def _importance(study: dict, rows: list[dict]) -> list[dict]:
     if len(rows) < 20 or len({row["objective"] for row in rows}) < 5:
         return []
+    import optuna
     distributions = {}
     for spec in study["settings"]["experiment"]["search_space"]:
         if spec["kind"] == "int":
@@ -264,7 +313,7 @@ def plot_results(studies: Sequence[dict], output: Path) -> None:
     top = select_top(studies)
     ranking = _ranking_rows(top)
     save_data("top8_ranking", ranking,
-              ["rank", "sampler", "trial_number", "objective", "mean_loss", "cvar_20", "sampler_seed"])
+              ["rank", "sampler", "trial_number", "objective", "mean_loss", "cvar_20", "severe_regret_steps", "sampler_seed"])
     if ranking:
         figure, axis = plt.subplots(figsize=(8, 4))
         axis.barh([f"{row['sampler'].upper()} seed {row['sampler_seed']} #{row['trial_number']}" for row in ranking],
@@ -338,7 +387,7 @@ def main(argv: Sequence[str] | None = None) -> None:
                 print(f"Exported {len(bundle['candidates'])} candidates and the default config to {args.output}")
             else:
                 plot_results(studies, args.output)
-    except (OSError, ValueError) as exc:
+    except (OSError, ValueError, KeyError, TypeError) as exc:
         parser.exit(1, f"{exc}\n")
 
 

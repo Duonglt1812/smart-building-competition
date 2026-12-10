@@ -853,8 +853,9 @@ def test_local_schedule_clock_timezone_and_weekend_calibration() -> None:
 
 def test_use_rls_false_bit_for_bit_identical_to_v21() -> None:
     env, meta, spec, obs = _load_scenario_policy("building_train_1", "fairbanks_1")
-    p_off_a = TransferPolicy(meta, spec, use_rls=False)
-    p_off_b = TransferPolicy(meta, spec, use_rls=False)
+    v21_cfg = PolicyConfig.v21_defaults()
+    p_off_a = TransferPolicy(meta, spec, config=v21_cfg, use_rls=False)
+    p_off_b = TransferPolicy(meta, spec, config=v21_cfg, use_rls=False)
 
     csv_path = PROJECT_ROOT / "results/v21_s14_8640/building_train_1/fairbanks_1/transfer/reward_components.csv"
     v21_rewards: list[float] | None = None
@@ -1333,8 +1334,9 @@ def test_v23_early_morning_preserves_comfort_margins() -> None:
 
 def test_v23_bleed_false_bit_for_bit_identical_to_v22() -> None:
     env, meta, spec, obs = _load_scenario_policy("building_train_1", "fairbanks_1")
-    p_v22_a = TransferPolicy(meta, spec, use_v23_bleed=False)
-    p_v22_b = TransferPolicy(meta, spec, use_v23_bleed=False)
+    v21_cfg = PolicyConfig.v21_defaults()
+    p_v22_a = TransferPolicy(meta, spec, config=v21_cfg, use_v23_bleed=False)
+    p_v22_b = TransferPolicy(meta, spec, config=v21_cfg, use_v23_bleed=False)
 
     csv_path = PROJECT_ROOT / "results/v22_8640/building_train_1/fairbanks_1/transfer/reward_components.csv"
     v22_rewards: list[float] | None = None
@@ -1396,13 +1398,12 @@ if __name__ == "__main__":
 
 
 def test_v23_rls_pulse_documents_previous_action_alignment(monkeypatch) -> None:
-    """Characterize the v2.3 lag so TV1 can correct it with a separate baseline."""
+    """Verify RLS update aligns T(t+1) - T(t) with u(t) and preserves calibrated lambda=0.9985."""
     env, meta, spec, obs = _load_scenario_policy()
     try:
         policy = TransferPolicy(meta, spec)
         estimator = policy._thermal_estimator
         assert estimator._forget_lambda == 0.9985
-        assert policy.cfg.rls_forget_lambda == 0.995
         seen = []
         monkeypatch.setattr(estimator, "_fit_transition",
                             lambda features, delta: seen.append((features[2], delta)))
@@ -1420,6 +1421,47 @@ def test_v23_rls_pulse_documents_previous_action_alignment(monkeypatch) -> None:
         policy.get_action(later)
         assert len(seen) == 2
         np.testing.assert_allclose([delta for _, delta in seen], [0.25, 0.0], atol=1e-5)
-        assert [heat for heat, _ in seen] == [0.0, 1.0]
+        assert [heat for heat, _ in seen] == [1.0, 0.0]
+    finally:
+        env.close()
+
+
+def test_v30_rls_lambda_margin_chatter_and_precool_continuity() -> None:
+    """Verify calibrated lambda retention, non-chattering low margin_cool_k, and smooth precool_tou_delta_k=0."""
+    env, meta, spec, obs = _load_scenario_policy()
+    try:
+        p_lam = TransferPolicy(meta, spec, config=PolicyConfig(rls_forget_lambda=0.988))
+        assert p_lam._thermal_estimator._forget_lambda == 0.9985
+
+        p_margin = TransferPolicy(meta, spec, config=PolicyConfig(margin_cool_k=0.15, small_zone_boost=0.0))
+        p_margin.comfort_temp_window = (294.0, 297.0)
+        o_warm = obs.copy()
+        o_warm[p_margin._z_temp_idx] = (296.845 - p_margin.zone_temp_mean) / p_margin.zone_temp_std
+        fi = {f: i for i, f in enumerate(meta["observation_field_names"])}
+        for k, i in fi.items():
+            if "occ" in k:
+                o_warm[i] = 0.5
+            elif "hod_cos" in k:
+                o_warm[i] = -1.0
+            elif "hod_sin" in k:
+                o_warm[i] = 0.0
+            elif "dow_cos" in k:
+                o_warm[i] = 0.6235
+            elif "dow_sin" in k:
+                o_warm[i] = 0.7818
+        p_margin.ahu_is_on = [True] * len(p_margin.ahu_is_on)
+        p_margin.ahu_state_steps = [10] * len(p_margin.ahu_state_steps)
+        p_margin._zone_cool_int[0] = 0.08
+        runs = [
+            int(p_margin.get_action(o_warm)["discrete_action"][p_margin._ahu_run_disc_idx[0]])
+            for _ in range(12)
+        ]
+        assert runs == [0] * 12, f"Unexpected cooling off-cycling chatter: {runs}"
+
+        p00 = TransferPolicy(meta, spec, config=PolicyConfig(precool_tou_delta_k=0.00))
+        p01 = TransferPolicy(meta, spec, config=PolicyConfig(precool_tou_delta_k=0.01))
+        _, hi00 = p00._rls_precond_band(rem_min=0.0, active_lead_min=60.0, direction="cool", oat_ref=298.0)
+        _, hi01 = p01._rls_precond_band(rem_min=0.0, active_lead_min=60.0, direction="cool", oat_ref=298.0)
+        assert abs(hi00 - hi01) < 1e-9, f"Discontinuity at precool_tou_delta_k=0: {hi00} vs {hi01}"
     finally:
         env.close()

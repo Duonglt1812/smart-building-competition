@@ -12,12 +12,27 @@ from optimization import artifacts, simulator_eval
 from optimization.optuna_search import _git_provenance, load_config, score_results
 
 
+def _scenario_content_signature(folder: Path) -> tuple[str, str, str]:
+    gin = (folder / "config.gin").read_text(encoding="utf-8")
+    weather_path = simulator_eval._gin_file(gin, "weather_csv_path")
+    return (
+        artifacts.sha256((folder / "floor_plan.npy").read_bytes()).hexdigest(),
+        artifacts.sha256((folder / "zone_map.npy").read_bytes()).hexdigest(),
+        artifacts.sha256(weather_path.read_bytes()).hexdigest(),
+    )
+
+
 def holdout_folders(path: Path) -> dict[str, Path]:
     entries = artifacts.read_json(path)["scenarios"]
-    if len(entries) != 12:
-        raise ValueError("Expected 12 scenario entries in the TV3 Holdout manifest")
+    if not isinstance(entries, list) or not entries:
+        raise ValueError("Expected a non-empty list of scenario entries in the TV3 Holdout manifest")
     train_ids = simulator_eval.train_scenarios()
     train_root = simulator_eval.TRAIN_ROOT.resolve()
+    train_signatures = {
+        _scenario_content_signature(folder)
+        for folder in simulator_eval.training_folders(tuple(sorted(train_ids))).values()
+        if (folder / "config.gin").is_file()
+    }
     folders = {}
     for entry in entries:
         scenario_id = entry["scenario_id"]
@@ -27,6 +42,8 @@ def holdout_folders(path: Path) -> dict[str, Path]:
             or folder == train_root or folder.is_relative_to(train_root)
             or folder in folders.values()
         ):
+            raise ValueError(f"Duplicate or Train scenario in Holdout: {scenario_id}")
+        if (folder / "config.gin").is_file() and _scenario_content_signature(folder) in train_signatures:
             raise ValueError(f"Duplicate or Train scenario in Holdout: {scenario_id}")
         folders[scenario_id] = folder
     return folders
@@ -79,7 +96,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     args = parser.parse_args(argv)
     try:
         summary = validate(args.config, args.split, args.output, args.workers, args.steps, args.holdout_manifest)
-    except (ExceptionGroup, OSError, ValueError, KeyError) as exc:
+    except (ExceptionGroup, OSError, ValueError, KeyError, TypeError) as exc:
         parser.exit(1, f"{exc}\n")
     print(f"{args.split}: {len(summary['scenarios'])} scenarios, "
           f"mean loss={summary['mean_loss']:.9g}, CVaR20={summary['cvar_20']:.9g}, "

@@ -349,6 +349,7 @@ class TransferPolicy:
         self.clock.reset()
         self._prev_u_heat: float = 0.0
         self._prev_u_cool: float = 0.0
+        self._pending_rls_obs: tuple[float, float, float, float] | None = None
         self._rls_eval_counter: int = 0
         self._rls_lunch_eval_counter: int = 0
         self._cached_morning_lead: ThermalLeadTime | None = None
@@ -699,6 +700,18 @@ class TransferPolicy:
         continuous.clip(-1.0, 1.0, out=continuous)
         if self._thermal_estimator is not None:
             self._record_prev_effort(continuous, discrete)
+            if self.use_v23_bleed and self._pending_rls_obs is not None:
+                t_min_k, t_max_k, t_mean_k, mean_oat_val = self._pending_rls_obs
+                self._pending_rls_obs = None
+                self._thermal_estimator.update(
+                    t_min_k,
+                    t_max_k,
+                    t_mean_k,
+                    mean_oat_val,
+                    self._prev_u_heat,
+                    self._prev_u_cool,
+                    dt_min=float(STEP_MINUTES),
+                )
         return {"continuous_action": continuous, "discrete_action": discrete}
 
     @staticmethod
@@ -740,9 +753,13 @@ class TransferPolicy:
                 oat_ref is not None
                 and math.isfinite(oat_ref)
                 and oat_ref > TOU_PRECOOL_OAT_THRESH_K
-                and self.cfg.precool_tou_delta_k > 0.0
+                and (self.use_v23_bleed or self.cfg.precool_tou_delta_k > 0.0)
             ):
-                delta = self.cfg.precool_tou_delta_k
+                delta = (
+                    max(self.cfg.margin_cool_k, self.cfg.precool_tou_delta_k)
+                    if self.use_v23_bleed
+                    else self.cfg.precool_tou_delta_k
+                )
             else:
                 delta = self.cfg.margin_cool_k
             return self.cfg.eco_frost_temp_k, c_hi - delta * progress
@@ -881,16 +898,25 @@ class TransferPolicy:
                 and math.isfinite(t_min_k)
                 and math.isfinite(t_max_k)
             )
+            self._pending_rls_obs = None
             if has_valid_thermo:
-                self._thermal_estimator.update(
-                    t_min_k,
-                    t_max_k,
-                    t_mean_k,
-                    mean_oat_val,
-                    self._prev_u_heat,
-                    self._prev_u_cool,
-                    dt_min=float(STEP_MINUTES),
-                )
+                if self.use_v23_bleed:
+                    self._pending_rls_obs = (
+                        t_min_k,
+                        t_max_k,
+                        t_mean_k,
+                        mean_oat_val,
+                    )
+                else:
+                    self._thermal_estimator.update(
+                        t_min_k,
+                        t_max_k,
+                        t_mean_k,
+                        mean_oat_val,
+                        self._prev_u_heat,
+                        self._prev_u_cool,
+                        dt_min=float(STEP_MINUTES),
+                    )
 
             c_lo_win, c_hi_win = self.comfort_temp_window
             lead_time_active = False
@@ -921,9 +947,14 @@ class TransferPolicy:
                         if (
                             self._oat_ema is not None
                             and self._oat_ema > TOU_PRECOOL_OAT_THRESH_K
-                            and self.cfg.precool_tou_delta_k > 0.0
+                            and (self.use_v23_bleed or self.cfg.precool_tou_delta_k > 0.0)
                         ):
-                            target_hi = c_hi_win - self.cfg.precool_tou_delta_k
+                            delta_cool = (
+                                max(self.cfg.margin_cool_k, self.cfg.precool_tou_delta_k)
+                                if self.use_v23_bleed
+                                else self.cfg.precool_tou_delta_k
+                            )
+                            target_hi = c_hi_win - delta_cool
                         else:
                             target_hi = c_hi_win - self.cfg.margin_cool_k
                         raw_est = self._thermal_estimator.predict_lead_time(
@@ -1277,8 +1308,18 @@ class TransferPolicy:
             if active_hold_mode:
                 min_chr = float(ahu_min_cool_hr[k])
                 min_hhr = float(ahu_min_heat_hr[k])
+                cool_enter_margin = (
+                    min(COAST_ENTER_MARGIN_K, self.cfg.margin_cool_k)
+                    if self.use_v23_bleed
+                    else COAST_ENTER_MARGIN_K
+                )
+                cool_wake_margin = (
+                    min(COAST_WAKE_MARGIN_K, 0.7 * cool_enter_margin)
+                    if self.use_v23_bleed
+                    else COAST_WAKE_MARGIN_K
+                )
                 if self.ahu_coasting[i]:
-                    stay_off = (min_chr > COAST_WAKE_MARGIN_K and min_hhr > COAST_WAKE_MARGIN_K) or (
+                    stay_off = (min_chr > cool_wake_margin and min_hhr > COAST_WAKE_MARGIN_K) or (
                         self.ahu_state_steps[i] < MIN_OFF_STEPS and min_chr > 0.0 and min_hhr > 0.0
                     )
                     if stay_off:
@@ -1287,11 +1328,6 @@ class TransferPolicy:
                     self.ahu_coasting[i] = False
                 else:
                     min_ahu_flow_200 = n_z_arr[k] * MIN_DAMPER_FLOOR * fl_max_200
-                    cool_enter_margin = (
-                        min(COAST_ENTER_MARGIN_K, self.cfg.margin_cool_k)
-                        if self.use_v23_bleed
-                        else COAST_ENTER_MARGIN_K
-                    )
                     if (
                         self.ahu_is_on[i]
                         and self.ahu_state_steps[i] >= MIN_ON_STEPS

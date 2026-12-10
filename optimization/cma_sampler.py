@@ -8,6 +8,17 @@ from optuna.samplers import BaseSampler
 from optuna.trial import TrialState
 
 
+_FIVE_MIN_STEP_PARAMS = {"coast_window_min", "holiday_grace_min"}
+
+
+def _derive_trial_seed(sampler_seed: int, trial_number: int) -> int:
+    return int(
+        np.random.SeedSequence([sampler_seed, trial_number]).generate_state(
+            1, dtype=np.uint32
+        )[0]
+    )
+
+
 class WarmCmaSampler(BaseSampler):
     """Rebuild complete generations from SQLite after a restart."""
 
@@ -18,7 +29,8 @@ class WarmCmaSampler(BaseSampler):
         self._distributions = {}
         for spec in specs:
             if spec.kind == "int":
-                distribution = IntDistribution(int(spec.low), int(spec.high))
+                step = 5 if spec.name in _FIVE_MIN_STEP_PARAMS else 1
+                distribution = IntDistribution(int(spec.low), int(spec.high), step=step)
             else:
                 distribution = FloatDistribution(spec.low, spec.high)
             if not distribution.single():
@@ -31,6 +43,13 @@ class WarmCmaSampler(BaseSampler):
         self._integer = np.array([
             isinstance(d, IntDistribution) for d in self._distributions.values()
         ])
+        self._int_steps = np.array(
+            [
+                d.step if isinstance(d, IntDistribution) else 0
+                for d in self._distributions.values()
+            ],
+            dtype=float,
+        )
         self._center = (np.array([center[n] for n in self._distributions]) - self._lows) / self._widths
         self._sigma = sigma
         self._seed = seed
@@ -47,7 +66,7 @@ class WarmCmaSampler(BaseSampler):
             mean=self._center.copy(),
             sigma=self._sigma,
             bounds=bounds,
-            steps=np.where(self._integer, 1 / self._widths, 0),
+            steps=np.where(self._integer, self._int_steps / self._widths, 0.0),
             seed=self._seed,
         )
         generation = []
@@ -59,13 +78,23 @@ class WarmCmaSampler(BaseSampler):
                 generation = []
 
         # A failed attempt consumes a trial number, never a member of a generation.
-        optimizer.reseed_rng((self._seed + trial.number) % (2**32))
+        optimizer.reseed_rng(_derive_trial_seed(self._seed, trial.number))
         encoded, raw = optimizer.ask()
         values = self._lows + self._widths * encoded
-        params = {
-            name: int(round(value)) if integer else float(value)
-            for name, value, integer in zip(self._distributions, values, self._integer)
-        }
+        params = {}
+        for name, dist, value, is_int, step_val in zip(
+            self._distributions,
+            self._distributions.values(),
+            values,
+            self._integer,
+            self._int_steps,
+        ):
+            if is_int:
+                step = int(step_val)
+                snapped = int(dist.low) + int(round((value - dist.low) / step)) * step
+                params[name] = max(int(dist.low), min(int(dist.high), snapped))
+            else:
+                params[name] = float(min(dist.high, max(dist.low, value)))
         self.proposal = {
             "cma_vector": raw.tolist(),
             "cma_generation": optimizer.generation,
