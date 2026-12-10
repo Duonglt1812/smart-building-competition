@@ -60,6 +60,8 @@ RLS_MAX_LEAD_TIME_MIN = max(RLS_MAX_HEAT_LEAD_MIN, RLS_MAX_COOL_LEAD_MIN)
 RLS_ROLLOUT_INTERVAL_STEPS = 3
 RLS_LUNCH_MIN_LEAD_MIN = 5.0
 RLS_LUNCH_MAX_LEAD_MIN = 55.0
+V31_PER_AHU_MAX_HEAT_LEAD_MIN = 120.0
+V31_PER_AHU_MAX_COOL_LEAD_MIN = 120.0
 V23_BLEED_WINDOW_MIN = 20.0
 V23_BLEED_EMERGENCY_HEAT_ERR_K = 1.2
 V23_BLEED_TANK_FLOOR_K = 342.0
@@ -82,12 +84,16 @@ class TransferPolicy:
         use_rls: bool = True,
         thermal_estimator: ThermalLeadTimeEstimator | None = None,
         use_v23_bleed: bool | None = None,
+        use_per_ahu_rls: bool | None = None,
+        thermal_bank: Any | None = None,
+        share_prior: bool = True,
     ) -> None:
         self.metadata = building_meta_data
         self.action_spec = action_spec
         self.cfg = config or PolicyConfig()
         self.use_rls = bool(use_rls)
         self.use_v23_bleed = self.use_rls if use_v23_bleed is None else bool(use_v23_bleed)
+        self.share_prior = bool(share_prior)
 
         self.comfort_temp_window = tuple(float(x) for x in building_meta_data["comfort_temp_window"])
         self.eco_temp_window = tuple(float(x) for x in building_meta_data["eco_temp_window"])
@@ -133,8 +139,38 @@ class TransferPolicy:
             morning_start_hour=self.morning_start_hour,
             evening_start_hour=self.evening_start_hour,
         )
+        if not self.use_rls or self.n_ahu < 1:
+            self.use_per_ahu_rls = False
+        elif use_per_ahu_rls is not None:
+            self.use_per_ahu_rls = bool(use_per_ahu_rls)
+        elif thermal_bank is not None:
+            self.use_per_ahu_rls = True
+        else:
+            self.use_per_ahu_rls = bool(self.use_v23_bleed and thermal_estimator is None)
+
         self._thermal_estimator: ThermalLeadTimeEstimator | None = None
-        if self.use_rls:
+        self._thermal_bank: Any | None = None
+        if self.use_per_ahu_rls:
+            if thermal_bank is not None:
+                self._thermal_bank = thermal_bank
+            else:
+                try:
+                    from smart_buildings.baselines.online_sysid import PerAHUThermalBank
+
+                    self._thermal_bank = PerAHUThermalBank(
+                        n_ahu=self.n_ahu,
+                        forget_lambda=0.9985,
+                        theta_prior=(0.0, 0.05, 0.08, -0.08),
+                        idle_leak=0.0005,
+                        bias_bound=0.08,
+                        share_prior=self.share_prior,
+                        sharing_strength=0.0005,
+                        max_gap_min=float(STEP_MINUTES),
+                    )
+                except ImportError:
+                    self._thermal_bank = None
+                    self.use_per_ahu_rls = False
+        elif self.use_rls:
             if thermal_estimator is not None:
                 self._thermal_estimator = thermal_estimator
             else:
@@ -324,6 +360,37 @@ class TransferPolicy:
             MIN_STATIC_PRESSURE_PA / STATIC_PRESSURE_MAX_PA
         )
 
+        # Pre-allocated arrays for O(1)-allocation per-AHU telemetry and final effort extraction.
+        self._nonempty_ahu_arr = np.array(nonempty_ahu, dtype=np.intp)
+        self._ahu_run_disc_idx_full = np.array(
+            [ctrl["run_discrete_idx"] for ctrl in self.ahu_controllers], dtype=np.intp
+        )
+        self._ahu_has_run_disc = (self._ahu_run_disc_idx_full >= 0) & (
+            self._ahu_run_disc_idx_full < self.n_discrete
+        )
+        self._ahu_run_disc_safe = np.where(self._ahu_has_run_disc, self._ahu_run_disc_idx_full, 0)
+        self._ahu_temp_cont_idx_full = np.array(
+            [ctrl["temp_idx"] for ctrl in self.ahu_controllers], dtype=np.intp
+        )
+        self._ahu_has_temp_cont = (self._ahu_temp_cont_idx_full >= 0) & (
+            self._ahu_temp_cont_idx_full < self.n_continuous
+        )
+        self._ahu_temp_cont_safe = np.where(self._ahu_has_temp_cont, self._ahu_temp_cont_idx_full, 0)
+        self._z_reheat_act_idx_full = np.array(
+            [idx if idx is not None else 0 for idx in r_raw], dtype=np.intp
+        )
+        self._ahu_n_reheat_arr = (
+            np.add.reduceat(self._z_has_reheat.astype(np.float64), self._ahu_starts)
+            if self._n_ne > 0
+            else np.empty(0, dtype=np.float64)
+        )
+        self._ahu_t_min_buf = np.full(self.n_ahu, np.nan, dtype=np.float64)
+        self._ahu_t_max_buf = np.full(self.n_ahu, np.nan, dtype=np.float64)
+        self._ahu_t_mean_buf = np.full(self.n_ahu, np.nan, dtype=np.float64)
+        self._ahu_oat_buf = np.full(self.n_ahu, np.nan, dtype=np.float64)
+        self._ahu_u_heat_buf = np.zeros(self.n_ahu, dtype=np.float64)
+        self._ahu_u_cool_buf = np.zeros(self.n_ahu, dtype=np.float64)
+
     @staticmethod
     def _numeric_suffix(name: str) -> int:
         match = re.search(r"(\d+)", name)
@@ -356,8 +423,19 @@ class TransferPolicy:
         self._cached_lunch_lead: ThermalLeadTime | None = None
         self._active_lead_time_min: float = 0.0
         self._active_lead_dir: str = "none"
+        self._pending_bank_obs: tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray] | None = None
+        self._cached_ahu_morning_leads: list[ThermalLeadTime] | None = None
+        self._cached_ahu_lunch_leads: list[ThermalLeadTime] | None = None
+        self._cached_ahu_valid_mask: np.ndarray | None = None
+        self._cached_ahu_lunch_valid_mask: np.ndarray | None = None
+        self._ahu_morning_latched = np.zeros(self.n_ahu, dtype=bool)
+        self._ahu_morning_lead_min = np.zeros(self.n_ahu, dtype=np.float64)
+        self._ahu_morning_start_gap = np.zeros(self.n_ahu, dtype=np.float64)
+        self._ahu_morning_dir: list[str] = ["none"] * self.n_ahu
         if self._thermal_estimator is not None and hasattr(self._thermal_estimator, "reset"):
             self._thermal_estimator.reset()
+        if self._thermal_bank is not None and hasattr(self._thermal_bank, "reset"):
+            self._thermal_bank.reset()
 
     def _set_ahu_run(
         self, i: int, on: bool, discrete: np.ndarray, ctrl: dict[str, Any]
@@ -698,7 +776,20 @@ class TransferPolicy:
                 continuous[self.water_pressure_idx] = -1.0
 
         continuous.clip(-1.0, 1.0, out=continuous)
-        if self._thermal_estimator is not None:
+        if self._thermal_bank is not None and self._pending_bank_obs is not None:
+            ahu_u_heat, ahu_u_cool = self._compute_ahu_final_efforts(continuous, discrete)
+            b_t_min, b_t_max, b_t_mean, b_oat = self._pending_bank_obs
+            self._pending_bank_obs = None
+            self._thermal_bank.update_all(
+                b_t_min,
+                b_t_max,
+                b_t_mean,
+                b_oat,
+                ahu_u_heat,
+                ahu_u_cool,
+                dt_min=float(STEP_MINUTES),
+            )
+        elif self._thermal_estimator is not None:
             self._record_prev_effort(continuous, discrete)
             if self.use_v23_bleed and self._pending_rls_obs is not None:
                 t_min_k, t_max_k, t_mean_k, mean_oat_val = self._pending_rls_obs
@@ -715,7 +806,11 @@ class TransferPolicy:
         return {"continuous_action": continuous, "discrete_action": discrete}
 
     @staticmethod
-    def _sanitize_lead_time(est: ThermalLeadTime | None) -> ThermalLeadTime | None:
+    def _sanitize_lead_time(
+        est: ThermalLeadTime | None,
+        max_heat_lead_min: float = RLS_MAX_HEAT_LEAD_MIN,
+        max_cool_lead_min: float = RLS_MAX_COOL_LEAD_MIN,
+    ) -> ThermalLeadTime | None:
         """Validate and clamp ThermalLeadTime boundary outputs from external estimators."""
         if est is None or not est.is_ready:
             return ThermalLeadTime(0.0, "none", False, 0.0) if est is not None else None
@@ -724,9 +819,9 @@ class TransferPolicy:
         if not math.isfinite(lead):
             return ThermalLeadTime(0.0, "none", False, 0.0)
         max_lead = (
-            RLS_MAX_HEAT_LEAD_MIN
+            max_heat_lead_min
             if direction == "heat"
-            else (RLS_MAX_COOL_LEAD_MIN if direction == "cool" else RLS_MAX_LEAD_TIME_MIN)
+            else (max_cool_lead_min if direction == "cool" else max(max_heat_lead_min, max_cool_lead_min))
         )
         lead = min(max_lead, max(0.0, lead))
         tau = float(est.est_tau_min) if (est.est_tau_min is not None and math.isfinite(est.est_tau_min)) else 0.0
@@ -740,6 +835,7 @@ class TransferPolicy:
         active_lead_min: float,
         direction: str,
         oat_ref: float | None,
+        start_gap_k: float | None = None,
     ) -> tuple[float, float]:
         """Target-anchored 2-way morning pre-conditioning ramp matching RLS wake lead time."""
         c_lo, c_hi = self.comfort_temp_window
@@ -747,7 +843,8 @@ class TransferPolicy:
         denom = max(float(active_lead_min), float(STEP_MINUTES))
         progress = min(1.0, max(0.0, 1.0 - rem / denom))
         if direction == "heat":
-            return c_lo - 6.0 * (1.0 - progress), 330.0
+            ramp_span = 6.0 if start_gap_k is None else min(6.0, max(0.0, 0.5 * float(start_gap_k)))
+            return c_lo - ramp_span * (1.0 - progress), 330.0
         if direction == "cool":
             if (
                 oat_ref is not None
@@ -764,6 +861,88 @@ class TransferPolicy:
                 delta = self.cfg.margin_cool_k
             return self.cfg.eco_frost_temp_k, c_hi - delta * progress
         return self.cfg.eco_frost_temp_k, 330.0
+
+    def _compute_ahu_thermo_vectors(
+        self,
+        t_all: np.ndarray,
+        all_finite_t: bool,
+        ahu_oats: list[float | None],
+    ) -> tuple[
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray,
+        np.ndarray | None,
+        np.ndarray | None,
+        np.ndarray | None,
+    ]:
+        """Compute per-AHU [K] extrema, mean, and OAT, invalidating whole AHU rows on any sensor fault."""
+        t_min = self._ahu_t_min_buf
+        t_max = self._ahu_t_max_buf
+        t_mean = self._ahu_t_mean_buf
+        oat = self._ahu_oat_buf
+        t_min.fill(np.nan)
+        t_max.fill(np.nan)
+        t_mean.fill(np.nan)
+        oat.fill(np.nan)
+        for i, oat_v in enumerate(ahu_oats):
+            if oat_v is not None and math.isfinite(oat_v):
+                oat[i] = oat_v
+        if self._n_ne <= 0:
+            return t_min, t_max, t_mean, oat, None, None, None
+        starts = self._ahu_starts
+        if all_finite_t:
+            ne_min = np.minimum.reduceat(t_all, starts)
+            ne_max = np.maximum.reduceat(t_all, starts)
+            ne_mean = np.add.reduceat(t_all, starts) / self._ahu_n_zones_arr
+            t_min[self._nonempty_ahu_arr] = ne_min
+            t_max[self._nonempty_ahu_arr] = ne_max
+            t_mean[self._nonempty_ahu_arr] = ne_mean
+            return t_min, t_max, t_mean, oat, ne_min, ne_max, ne_mean
+        ne_any_bad = np.maximum.reduceat((~np.isfinite(t_all)).view(np.uint8), starts) > 0
+        for k in range(self._n_ne):
+            if not ne_any_bad[k]:
+                i = self._nonempty_ahu[k]
+                s_idx, e_idx = self._ahu_slices[i]
+                t_slice = t_all[s_idx:e_idx]
+                t_min[i] = float(t_slice.min())
+                t_max[i] = float(t_slice.max())
+                t_mean[i] = float(t_slice.mean())
+        return t_min, t_max, t_mean, oat, None, None, None
+
+    def _compute_ahu_final_efforts(
+        self, continuous: np.ndarray, discrete: np.ndarray
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """Extract [K] final clipped cooling and heating efforts per AHU after HWS emission."""
+        u_cool = self._ahu_u_cool_buf
+        u_heat = self._ahu_u_heat_buf
+        u_cool.fill(0.0)
+        u_heat.fill(0.0)
+        if self.n_discrete > 0:
+            run_on = self._ahu_has_run_disc & (discrete[self._ahu_run_disc_safe] > 0)
+        else:
+            run_on = np.zeros(self.n_ahu, dtype=bool)
+        cool_mask = run_on & self._ahu_has_temp_cont
+        if cool_mask.any():
+            u_vals = continuous[self._ahu_temp_cont_safe]
+            u_cool[cool_mask] = np.clip((0.15 - u_vals[cool_mask]) / 1.15, 0.0, 1.0)
+        if (
+            0 <= self.water_discrete_idx < self.n_discrete
+            and discrete[self.water_discrete_idx] > 0
+            and self._n_ne > 0
+            and self.n_continuous > 0
+        ):
+            rh_vals = continuous[self._z_reheat_act_idx_full]
+            rh_01 = np.where(self._z_has_reheat, np.clip(0.5 * (rh_vals + 1.0), 0.0, 1.0), 0.0)
+            ne_rh_sum = np.add.reduceat(rh_01, self._ahu_starts)
+            ne_rh_mean = np.where(
+                self._ahu_n_reheat_arr > 0.0,
+                ne_rh_sum / np.maximum(1.0, self._ahu_n_reheat_arr),
+                0.0,
+            )
+            u_heat[self._nonempty_ahu_arr] = ne_rh_mean
+            u_heat *= run_on
+        return u_heat, u_cool
 
     def _record_prev_effort(self, continuous: np.ndarray, discrete: np.ndarray) -> None:
         """Record normalized scalar heating and cooling effort [0, 1] for next-step RLS update."""
@@ -793,6 +972,13 @@ class TransferPolicy:
     def get_action(self, obs: np.ndarray) -> dict[str, Any]:
         obs_arr = np.asarray(obs, dtype=np.float64)
         comfort_now, comfort_soon, num_occ, hour = self._read_schedule_signals(obs_arr)
+        ne_min_cached: np.ndarray | None = None
+        ne_max_cached: np.ndarray | None = None
+        ne_mean_cached: np.ndarray | None = None
+        mixed_per_ahu_precond = False
+        ahu_precond_ne: np.ndarray | None = None
+        ahu_rls_ready: np.ndarray | None = None
+        ahu_lunch_relax_ne: np.ndarray | None = None
 
         if not self.use_rls:
             mode = self.supervisor.update(comfort_now, comfort_soon, num_occ, hour=hour)
@@ -891,140 +1077,313 @@ class TransferPolicy:
                 all_finite_t = True
                 t_min_k = t_max_k = t_mean_k = float("nan")
 
-            has_valid_thermo = (
-                self._thermal_estimator is not None
-                and mean_oat_val is not None
-                and math.isfinite(mean_oat_val)
-                and math.isfinite(t_min_k)
-                and math.isfinite(t_max_k)
-            )
-            self._pending_rls_obs = None
-            if has_valid_thermo:
-                if self.use_v23_bleed:
-                    self._pending_rls_obs = (
-                        t_min_k,
-                        t_max_k,
-                        t_mean_k,
-                        mean_oat_val,
-                    )
-                else:
-                    self._thermal_estimator.update(
-                        t_min_k,
-                        t_max_k,
-                        t_mean_k,
-                        mean_oat_val,
-                        self._prev_u_heat,
-                        self._prev_u_cool,
-                        dt_min=float(STEP_MINUTES),
-                    )
-
             c_lo_win, c_hi_win = self.comfort_temp_window
             lead_time_active = False
             rls_morning_active = False
             rls_rem_min = sched.minutes_to_open
-            in_morning_window = (
-                (not comfort_now)
-                and sched.is_calibrated
-                and sched.minutes_to_open is not None
-                and 0.0 < sched.minutes_to_open <= RLS_MAX_LEAD_TIME_MIN
-                and has_valid_thermo
-            )
-            if in_morning_window:
-                holiday_block = (
-                    self.idx_comfort_soon is not None
-                    and sched.minutes_to_open <= 60.0
-                    and (not comfort_soon)
-                )
-                if holiday_block:
-                    self._cached_morning_lead = None
-                    self._rls_eval_counter = 0
-                else:
-                    if (
-                        self._cached_morning_lead is None
-                        or (self._rls_eval_counter % RLS_ROLLOUT_INTERVAL_STEPS) == 0
-                    ):
-                        target_lo = c_lo_win
-                        if (
-                            self._oat_ema is not None
-                            and self._oat_ema > TOU_PRECOOL_OAT_THRESH_K
-                            and (self.use_v23_bleed or self.cfg.precool_tou_delta_k > 0.0)
-                        ):
-                            delta_cool = (
-                                max(self.cfg.margin_cool_k, self.cfg.precool_tou_delta_k)
-                                if self.use_v23_bleed
-                                else self.cfg.precool_tou_delta_k
-                            )
-                            target_hi = c_hi_win - delta_cool
-                        else:
-                            target_hi = c_hi_win - self.cfg.margin_cool_k
-                        raw_est = self._thermal_estimator.predict_lead_time(
-                            t_min_k,
-                            t_max_k,
-                            mean_oat_val,
-                            target_lo,
-                            target_hi,
-                            self.cfg.ramp_safety_factor,
-                        )
-                        self._cached_morning_lead = self._sanitize_lead_time(raw_est)
-                    self._rls_eval_counter += 1
-
-                    est = self._cached_morning_lead
-                    if est is not None and est.is_ready:
-                        rls_morning_active = True
-                        if est.direction in ("heat", "cool") and sched.minutes_to_open <= est.lead_time_min:
-                            lead_time_active = True
-                            self._active_lead_time_min = max(self._active_lead_time_min, est.lead_time_min)
-                            self._active_lead_dir = est.direction
-            else:
-                self._rls_eval_counter = 0
-                self._cached_morning_lead = None
-                self._active_lead_time_min = 0.0
-                self._active_lead_dir = "none"
-
             lunch_recovery_active = False
             lunch_guard_min_override: float | None = None
-            in_lunch_window = (
-                comfort_now
-                and self.supervisor.seen_occupant_today
-                and (cur_hour is not None and 11 <= cur_hour <= 13)
-                and has_valid_thermo
-                and (self.supervisor._is_occupied(num_occ, comfort_now=comfort_now) is False)
-            )
-            if in_lunch_window:
-                if (
-                    self._cached_lunch_lead is None
-                    or (self._rls_lunch_eval_counter % RLS_ROLLOUT_INTERVAL_STEPS) == 0
-                ):
-                    raw_lunch = self._thermal_estimator.predict_lead_time(
-                        t_min_k,
-                        t_max_k,
-                        mean_oat_val,
-                        c_lo_win,
-                        c_hi_win,
-                        self.cfg.ramp_safety_factor,
-                    )
-                    self._cached_lunch_lead = self._sanitize_lead_time(raw_lunch)
-                self._rls_lunch_eval_counter += 1
+            in_lunch_window = False
 
-                lunch_est = self._cached_lunch_lead
-                if lunch_est is not None and lunch_est.is_ready:
-                    lunch_lead = (
-                        0.0
-                        if lunch_est.direction == "none"
-                        else min(RLS_LUNCH_MAX_LEAD_MIN, max(RLS_LUNCH_MIN_LEAD_MIN, lunch_est.lead_time_min))
+            if self._thermal_bank is not None:
+                ahu_t_min, ahu_t_max, ahu_t_mean, ahu_oat, ne_min_cached, ne_max_cached, ne_mean_cached = (
+                    self._compute_ahu_thermo_vectors(t_all, all_finite_t, ahu_oats)
+                )
+                self._pending_bank_obs = (ahu_t_min, ahu_t_max, ahu_t_mean, ahu_oat)
+                ahu_sensor_valid = np.isfinite(ahu_t_min) & np.isfinite(ahu_t_max) & np.isfinite(ahu_oat)
+                any_bank_valid = bool(ahu_sensor_valid.any())
+                ahu_rls_ready = np.zeros(self.n_ahu, dtype=bool)
+                ahu_rls_wake = np.zeros(self.n_ahu, dtype=bool)
+
+                morning_horizon_min = max(V31_PER_AHU_MAX_HEAT_LEAD_MIN, V31_PER_AHU_MAX_COOL_LEAD_MIN)
+                in_morning_window = (
+                    (not comfort_now)
+                    and sched.is_calibrated
+                    and sched.minutes_to_open is not None
+                    and 0.0 < sched.minutes_to_open <= morning_horizon_min
+                )
+                if in_morning_window:
+                    holiday_block = (
+                        self.idx_comfort_soon is not None
+                        and sched.minutes_to_open <= 60.0
+                        and (not comfort_soon)
                     )
+                    if holiday_block or not any_bank_valid:
+                        self._cached_ahu_morning_leads = None
+                        self._cached_ahu_valid_mask = None
+                        self._rls_eval_counter = 0
+                        self._ahu_morning_latched.fill(False)
+                        self._ahu_morning_lead_min.fill(0.0)
+                        self._ahu_morning_start_gap.fill(0.0)
+                        self._ahu_morning_dir = ["none"] * self.n_ahu
+                    else:
+                        if (
+                            self._cached_ahu_morning_leads is None
+                            or self._cached_ahu_valid_mask is None
+                            or (not np.array_equal(self._cached_ahu_valid_mask, ahu_sensor_valid))
+                            or (self._rls_eval_counter % RLS_ROLLOUT_INTERVAL_STEPS) == 0
+                        ):
+                            target_lo = c_lo_win
+                            if (
+                                self._oat_ema is not None
+                                and self._oat_ema > TOU_PRECOOL_OAT_THRESH_K
+                                and (self.use_v23_bleed or self.cfg.precool_tou_delta_k > 0.0)
+                            ):
+                                delta_cool = (
+                                    max(self.cfg.margin_cool_k, self.cfg.precool_tou_delta_k)
+                                    if self.use_v23_bleed
+                                    else self.cfg.precool_tou_delta_k
+                                )
+                                target_hi = c_hi_win - delta_cool
+                            else:
+                                target_hi = c_hi_win - self.cfg.margin_cool_k
+                            raw_leads = self._thermal_bank.predict_ahu_leads(
+                                ahu_t_min,
+                                ahu_t_max,
+                                ahu_oat,
+                                target_lo,
+                                target_hi,
+                                self.cfg.ramp_safety_factor,
+                            )
+                            self._cached_ahu_morning_leads = [
+                                self._sanitize_lead_time(
+                                    est_i,
+                                    max_heat_lead_min=V31_PER_AHU_MAX_HEAT_LEAD_MIN,
+                                    max_cool_lead_min=V31_PER_AHU_MAX_COOL_LEAD_MIN,
+                                )
+                                for est_i in raw_leads
+                            ]
+                            self._cached_ahu_valid_mask = ahu_sensor_valid.copy()
+                        self._rls_eval_counter += 1
+
+                        cached_leads = self._cached_ahu_morning_leads
+                        for i in range(self.n_ahu):
+                            est_i = cached_leads[i]
+                            if est_i is not None and est_i.is_ready and ahu_sensor_valid[i]:
+                                ahu_rls_ready[i] = True
+                                if self._ahu_morning_latched[i]:
+                                    ahu_rls_wake[i] = True
+                                    if est_i.direction == "heat":
+                                        self._ahu_morning_lead_min[i] = max(
+                                            self._ahu_morning_lead_min[i], est_i.lead_time_min
+                                        )
+                                elif (
+                                    est_i.direction in ("heat", "cool")
+                                    and sched.minutes_to_open <= est_i.lead_time_min
+                                ):
+                                    ahu_rls_wake[i] = True
+                                    is_heat = est_i.direction == "heat"
+                                    self._ahu_morning_latched[i] = is_heat
+                                    self._ahu_morning_lead_min[i] = est_i.lead_time_min
+                                    self._ahu_morning_dir[i] = est_i.direction
+                                    self._ahu_morning_start_gap[i] = (
+                                        max(0.0, c_lo_win - float(ahu_t_min[i])) if is_heat else 0.0
+                                    )
+                                else:
+                                    self._ahu_morning_lead_min[i] = 0.0
+                                    self._ahu_morning_start_gap[i] = 0.0
+                                    self._ahu_morning_dir[i] = "none"
+                            else:
+                                self._ahu_morning_latched[i] = False
+                                self._ahu_morning_lead_min[i] = 0.0
+                                self._ahu_morning_start_gap[i] = 0.0
+                                self._ahu_morning_dir[i] = "none"
+                        lead_time_active = bool(ahu_rls_wake.any())
+                else:
+                    self._rls_eval_counter = 0
+                    self._cached_ahu_morning_leads = None
+                    self._cached_ahu_valid_mask = None
+                    self._ahu_morning_latched.fill(False)
+                    self._ahu_morning_lead_min.fill(0.0)
+                    self._ahu_morning_start_gap.fill(0.0)
+                    self._ahu_morning_dir = ["none"] * self.n_ahu
+
+                ahu_lunch_ready = np.zeros(self.n_ahu, dtype=bool)
+                ahu_lunch_recover = np.zeros(self.n_ahu, dtype=bool)
+                in_lunch_window = (
+                    comfort_now
+                    and self.supervisor.seen_occupant_today
+                    and (cur_hour is not None and 11 <= cur_hour <= 13)
+                    and any_bank_valid
+                    and (self.supervisor._is_occupied(num_occ, comfort_now=comfort_now) is False)
+                )
+                if in_lunch_window:
+                    if (
+                        self._cached_ahu_lunch_leads is None
+                        or self._cached_ahu_lunch_valid_mask is None
+                        or (not np.array_equal(self._cached_ahu_lunch_valid_mask, ahu_sensor_valid))
+                        or (self._rls_lunch_eval_counter % RLS_ROLLOUT_INTERVAL_STEPS) == 0
+                    ):
+                        raw_lunch_list = self._thermal_bank.predict_ahu_leads(
+                            ahu_t_min,
+                            ahu_t_max,
+                            ahu_oat,
+                            c_lo_win,
+                            c_hi_win,
+                            self.cfg.ramp_safety_factor,
+                        )
+                        self._cached_ahu_lunch_leads = [
+                            self._sanitize_lead_time(est_i) for est_i in raw_lunch_list
+                        ]
+                        self._cached_ahu_lunch_valid_mask = ahu_sensor_valid.copy()
+                    self._rls_lunch_eval_counter += 1
+
                     rem_lunch = (
                         sched.minutes_to_lunch_end
                         if sched.minutes_to_lunch_end is not None
                         else max(0.0, 60.0 - (self.supervisor.vacancy_steps + 1) * STEP_MINUTES)
                     )
-                    if lunch_lead > 0.0 and rem_lunch <= lunch_lead:
-                        lunch_recovery_active = True
-                    else:
-                        lunch_guard_min_override = max(0.0, 60.0 - lunch_lead)
+                    max_ready_lunch_lead = 0.0
+                    for i, l_est in enumerate(self._cached_ahu_lunch_leads):
+                        if l_est is not None and l_est.is_ready and ahu_sensor_valid[i]:
+                            ahu_lunch_ready[i] = True
+                            l_lead = (
+                                0.0
+                                if l_est.direction == "none"
+                                else min(
+                                    RLS_LUNCH_MAX_LEAD_MIN,
+                                    max(RLS_LUNCH_MIN_LEAD_MIN, l_est.lead_time_min),
+                                )
+                            )
+                            max_ready_lunch_lead = max(max_ready_lunch_lead, l_lead)
+                            if l_lead > 0.0 and rem_lunch <= l_lead:
+                                ahu_lunch_recover[i] = True
+                    lunch_recovery_active = bool(ahu_lunch_recover.any())
+                    if (not lunch_recovery_active) and ahu_lunch_ready.any():
+                        lunch_guard_min_override = max(0.0, 60.0 - max_ready_lunch_lead)
+                else:
+                    self._rls_lunch_eval_counter = 0
+                    self._cached_ahu_lunch_leads = None
+                    self._cached_ahu_lunch_valid_mask = None
             else:
-                self._rls_lunch_eval_counter = 0
-                self._cached_lunch_lead = None
+                has_valid_thermo = (
+                    self._thermal_estimator is not None
+                    and mean_oat_val is not None
+                    and math.isfinite(mean_oat_val)
+                    and math.isfinite(t_min_k)
+                    and math.isfinite(t_max_k)
+                )
+                self._pending_rls_obs = None
+                if has_valid_thermo:
+                    if self.use_v23_bleed:
+                        self._pending_rls_obs = (
+                            t_min_k,
+                            t_max_k,
+                            t_mean_k,
+                            mean_oat_val,
+                        )
+                    else:
+                        self._thermal_estimator.update(
+                            t_min_k,
+                            t_max_k,
+                            t_mean_k,
+                            mean_oat_val,
+                            self._prev_u_heat,
+                            self._prev_u_cool,
+                            dt_min=float(STEP_MINUTES),
+                        )
+
+                in_morning_window = (
+                    (not comfort_now)
+                    and sched.is_calibrated
+                    and sched.minutes_to_open is not None
+                    and 0.0 < sched.minutes_to_open <= RLS_MAX_LEAD_TIME_MIN
+                    and has_valid_thermo
+                )
+                if in_morning_window:
+                    holiday_block = (
+                        self.idx_comfort_soon is not None
+                        and sched.minutes_to_open <= 60.0
+                        and (not comfort_soon)
+                    )
+                    if holiday_block:
+                        self._cached_morning_lead = None
+                        self._rls_eval_counter = 0
+                    else:
+                        if (
+                            self._cached_morning_lead is None
+                            or (self._rls_eval_counter % RLS_ROLLOUT_INTERVAL_STEPS) == 0
+                        ):
+                            target_lo = c_lo_win
+                            if (
+                                self._oat_ema is not None
+                                and self._oat_ema > TOU_PRECOOL_OAT_THRESH_K
+                                and (self.use_v23_bleed or self.cfg.precool_tou_delta_k > 0.0)
+                            ):
+                                delta_cool = (
+                                    max(self.cfg.margin_cool_k, self.cfg.precool_tou_delta_k)
+                                    if self.use_v23_bleed
+                                    else self.cfg.precool_tou_delta_k
+                                )
+                                target_hi = c_hi_win - delta_cool
+                            else:
+                                target_hi = c_hi_win - self.cfg.margin_cool_k
+                            raw_est = self._thermal_estimator.predict_lead_time(
+                                t_min_k,
+                                t_max_k,
+                                mean_oat_val,
+                                target_lo,
+                                target_hi,
+                                self.cfg.ramp_safety_factor,
+                            )
+                            self._cached_morning_lead = self._sanitize_lead_time(raw_est)
+                        self._rls_eval_counter += 1
+
+                        est = self._cached_morning_lead
+                        if est is not None and est.is_ready:
+                            rls_morning_active = True
+                            if est.direction in ("heat", "cool") and sched.minutes_to_open <= est.lead_time_min:
+                                lead_time_active = True
+                                self._active_lead_time_min = max(self._active_lead_time_min, est.lead_time_min)
+                                self._active_lead_dir = est.direction
+                else:
+                    self._rls_eval_counter = 0
+                    self._cached_morning_lead = None
+                    self._active_lead_time_min = 0.0
+                    self._active_lead_dir = "none"
+
+                in_lunch_window = (
+                    comfort_now
+                    and self.supervisor.seen_occupant_today
+                    and (cur_hour is not None and 11 <= cur_hour <= 13)
+                    and has_valid_thermo
+                    and (self.supervisor._is_occupied(num_occ, comfort_now=comfort_now) is False)
+                )
+                if in_lunch_window:
+                    if (
+                        self._cached_lunch_lead is None
+                        or (self._rls_lunch_eval_counter % RLS_ROLLOUT_INTERVAL_STEPS) == 0
+                    ):
+                        raw_lunch = self._thermal_estimator.predict_lead_time(
+                            t_min_k,
+                            t_max_k,
+                            mean_oat_val,
+                            c_lo_win,
+                            c_hi_win,
+                            self.cfg.ramp_safety_factor,
+                        )
+                        self._cached_lunch_lead = self._sanitize_lead_time(raw_lunch)
+                    self._rls_lunch_eval_counter += 1
+
+                    lunch_est = self._cached_lunch_lead
+                    if lunch_est is not None and lunch_est.is_ready:
+                        lunch_lead = (
+                            0.0
+                            if lunch_est.direction == "none"
+                            else min(RLS_LUNCH_MAX_LEAD_MIN, max(RLS_LUNCH_MIN_LEAD_MIN, lunch_est.lead_time_min))
+                        )
+                        rem_lunch = (
+                            sched.minutes_to_lunch_end
+                            if sched.minutes_to_lunch_end is not None
+                            else max(0.0, 60.0 - (self.supervisor.vacancy_steps + 1) * STEP_MINUTES)
+                        )
+                        if lunch_lead > 0.0 and rem_lunch <= lunch_lead:
+                            lunch_recovery_active = True
+                        else:
+                            lunch_guard_min_override = max(0.0, 60.0 - lunch_lead)
+                else:
+                    self._rls_lunch_eval_counter = 0
+                    self._cached_lunch_lead = None
 
             mode = self.supervisor.update(
                 comfort_now,
@@ -1047,7 +1406,31 @@ class TransferPolicy:
                 return self._emit_hws_command(continuous, discrete, 0.0, None)
 
             active_hold_mode = mode in (SupervisoryMode.OCCUPIED, SupervisoryMode.LUNCH_VACANCY)
-            if rls_morning_active:
+            if self._thermal_bank is not None:
+                if mode == SupervisoryMode.PRE_CONDITIONING:
+                    ahu_precond_ne = np.array(
+                        [
+                            bool(ahu_rls_wake[self._nonempty_ahu[k]])
+                            if ahu_rls_ready[self._nonempty_ahu[k]]
+                            else (self.precond_steps >= 6)
+                            for k in range(self._n_ne)
+                        ],
+                        dtype=bool,
+                    )
+                    mixed_per_ahu_precond = bool(ahu_precond_ne.any())
+                    active_precond = mixed_per_ahu_precond
+                    unocc_frost_mode = not mixed_per_ahu_precond
+                else:
+                    active_precond = False
+                    unocc_frost_mode = mode in (
+                        SupervisoryMode.UNOCCUPIED_OFF,
+                        SupervisoryMode.HOLIDAY_RELEASE,
+                    )
+                if in_lunch_window and mode == SupervisoryMode.OCCUPIED and lunch_recovery_active:
+                    relax_mask = ahu_lunch_ready & (~ahu_lunch_recover)
+                    if relax_mask.any():
+                        ahu_lunch_relax_ne = relax_mask[self._nonempty_ahu_arr]
+            elif rls_morning_active:
                 active_precond = (mode == SupervisoryMode.PRE_CONDITIONING) and lead_time_active
                 unocc_frost_mode = (
                     mode in (SupervisoryMode.UNOCCUPIED_OFF, SupervisoryMode.HOLIDAY_RELEASE)
@@ -1107,9 +1490,12 @@ class TransferPolicy:
             for k in range(n_ne):
                 self.ahu_coasting[self._nonempty_ahu[k]] = False
 
+        ahu_asleep_ne: np.ndarray | None = None
+        ahu_frost_ne: np.ndarray | None = None
+
         # Fast path when all AHUs are in unoccupied frost monitoring mode.
         if unocc_frost_mode:
-            z_min_ahu = np.minimum.reduceat(t_all, starts)
+            z_min_ahu = ne_min_cached if ne_min_cached is not None else np.minimum.reduceat(t_all, starts)
             lo_eff_ne = np.empty(n_ne, dtype=np.float64)
             any_frost = False
             weekend_floor = max(
@@ -1148,20 +1534,92 @@ class TransferPolicy:
             hi_eff_all = np.full(self._n_zones, 330.0, dtype=np.float64)
             s_lo_all, s_hi_all = lo_eff_all, hi_eff_all
         else:
-            for i in self._nonempty_ahu:
-                self.ahu_frost_active[i] = False
-            if active_precond:
-                if rls_morning_active:
-                    p_lo, p_hi = self._rls_precond_band(
-                        rls_rem_min, self._active_lead_time_min, self._active_lead_dir, self._oat_ema
-                    )
-                else:
-                    p_lo, p_hi = self._precond_band(self._oat_ema)
-                lo_eff_all = np.full(self._n_zones, p_lo, dtype=np.float64)
-                hi_eff_all = np.full(self._n_zones, p_hi, dtype=np.float64)
+            if mixed_per_ahu_precond and ahu_precond_ne is not None and ahu_rls_ready is not None:
+                z_min_ahu = ne_min_cached if ne_min_cached is not None else np.minimum.reduceat(t_all, starts)
+                lo_eff_ne = np.empty(n_ne, dtype=np.float64)
+                hi_eff_ne = np.empty(n_ne, dtype=np.float64)
+                ahu_asleep_ne = np.zeros(n_ne, dtype=bool)
+                ahu_frost_ne = np.zeros(n_ne, dtype=bool)
+                weekend_floor = max(
+                    V23_WEEKEND_DEEP_SETBACK_FLOOR_MIN_K,
+                    self.cfg.eco_frost_temp_k - V23_WEEKEND_DEEP_SETBACK_DROP_K,
+                )
+                for k in range(n_ne):
+                    i = self._nonempty_ahu[k]
+                    ctrl = self.ahu_controllers[i]
+                    if ahu_precond_ne[k]:
+                        self.ahu_frost_active[i] = False
+                        if ahu_rls_ready[i]:
+                            p_lo_i, p_hi_i = self._rls_precond_band(
+                                rls_rem_min,
+                                float(self._ahu_morning_lead_min[i]),
+                                self._ahu_morning_dir[i],
+                                self._oat_ema,
+                                start_gap_k=float(self._ahu_morning_start_gap[i])
+                                if self._ahu_morning_dir[i] == "heat"
+                                else None,
+                            )
+                        else:
+                            p_lo_i, p_hi_i = self._precond_band(self._oat_ema)
+                        lo_eff_ne[k] = p_lo_i
+                        hi_eff_ne[k] = p_hi_i
+                    else:
+                        ahu_frost_ne[k] = True
+                        frost_floor = (
+                            weekend_floor
+                            if weekend_deep_setback
+                            else self._frost_floor_from_oat(ahu_oats[i])
+                        )
+                        z_min_i = float(z_min_ahu[k])
+                        if self.ahu_frost_active[i]:
+                            if (
+                                self.ahu_state_steps[i] >= MIN_ON_STEPS
+                                and z_min_i >= frost_floor + FROST_HYSTERESIS_K
+                            ):
+                                self.ahu_frost_active[i] = False
+                        else:
+                            if z_min_i < frost_floor - FROST_EMERGENCY_DROP_K or (
+                                z_min_i < frost_floor and self.ahu_state_steps[i] >= MIN_FROST_OFF_STEPS
+                            ):
+                                self.ahu_frost_active[i] = True
+                        if not self.ahu_frost_active[i]:
+                            s_idx, e_idx = self._ahu_slices[i]
+                            self._zone_cool_int[s_idx:e_idx] = 0.0
+                            self._zone_heat_int[s_idx:e_idx] = 0.0
+                            self._shut_ahu_off(i, discrete, ctrl, clear_cool_int=True)
+                            ahu_asleep_ne[k] = True
+                            lo_eff_ne[k] = frost_floor
+                            hi_eff_ne[k] = 330.0
+                        else:
+                            lo_eff_ne[k] = frost_floor + FROST_HYSTERESIS_K
+                            hi_eff_ne[k] = 330.0
+                lo_eff_all = lo_eff_ne[self._zone_ahu_idx]
+                hi_eff_all = hi_eff_ne[self._zone_ahu_idx]
                 s_lo_all, s_hi_all = lo_eff_all, hi_eff_all
             else:
-                s_lo_all, s_hi_all, lo_eff_all, hi_eff_all = self._compute_all_zone_bands(obs_arr, mode)
+                for i in self._nonempty_ahu:
+                    self.ahu_frost_active[i] = False
+                if active_precond:
+                    if rls_morning_active:
+                        p_lo, p_hi = self._rls_precond_band(
+                            rls_rem_min, self._active_lead_time_min, self._active_lead_dir, self._oat_ema
+                        )
+                    else:
+                        p_lo, p_hi = self._precond_band(self._oat_ema)
+                    lo_eff_all = np.full(self._n_zones, p_lo, dtype=np.float64)
+                    hi_eff_all = np.full(self._n_zones, p_hi, dtype=np.float64)
+                    s_lo_all, s_hi_all = lo_eff_all, hi_eff_all
+                else:
+                    s_lo_all, s_hi_all, lo_eff_all, hi_eff_all = self._compute_all_zone_bands(obs_arr, mode)
+                    if ahu_lunch_relax_ne is not None and ahu_lunch_relax_ne.any():
+                        s_lo_l, s_hi_l, lo_eff_l, hi_eff_l = self._compute_all_zone_bands(
+                            obs_arr, SupervisoryMode.LUNCH_VACANCY
+                        )
+                        relax_z = ahu_lunch_relax_ne[self._zone_ahu_idx]
+                        s_lo_all = np.where(relax_z, s_lo_l, s_lo_all)
+                        s_hi_all = np.where(relax_z, s_hi_l, s_hi_all)
+                        lo_eff_all = np.where(relax_z, lo_eff_l, lo_eff_all)
+                        hi_eff_all = np.where(relax_z, hi_eff_l, hi_eff_all)
 
         # Building-wide vectorized zone errors and AHU reductions in one C pass.
         signed_cool = t_all - hi_eff_all
@@ -1171,8 +1629,10 @@ class TransferPolicy:
         ahu_max_signed_cool = np.maximum.reduceat(signed_cool, starts)
         ahu_max_cool = np.maximum.reduceat(cool_err, starts)
         ahu_max_heat = np.maximum.reduceat(heat_err, starts)
-        ahu_inside_mean = np.add.reduceat(t_all, starts) / n_z_arr
-        ahu_max_temp = np.maximum.reduceat(t_all, starts)
+        ahu_inside_mean = (
+            ne_mean_cached if ne_mean_cached is not None else (np.add.reduceat(t_all, starts) / n_z_arr)
+        )
+        ahu_max_temp = ne_max_cached if ne_max_cached is not None else np.maximum.reduceat(t_all, starts)
 
         cur_p_pa_arr = np.array(
             [
@@ -1246,6 +1706,10 @@ class TransferPolicy:
             else:
                 self._zone_cool_int = fc_new
                 self._zone_heat_int = fh_new
+            if ahu_frost_ne is not None and ahu_frost_ne.any():
+                ahu_frost_z = ahu_frost_ne[self._zone_ahu_idx]
+                self._zone_cool_int[ahu_frost_z] = 0.0
+                self._zone_heat_int[ahu_frost_z] = 0.0
             fc = self._zone_cool_int
             fh = self._zone_heat_int
 
@@ -1263,7 +1727,15 @@ class TransferPolicy:
             ahu_min_heat_hr = None
             ahu_min_cool_hr = None
             fc_active = np.zeros(self._n_zones, dtype=np.float64)
-            fh_active = np.where(t_all < (hi_eff_all - 0.8), fh, 0.0) if active_precond else np.zeros(self._n_zones, dtype=np.float64)
+            if mixed_per_ahu_precond and ahu_precond_ne is not None:
+                precond_z = ahu_precond_ne[self._zone_ahu_idx]
+                fh_active = np.where(precond_z & (t_all < (hi_eff_all - 0.8)), fh, 0.0)
+            else:
+                fh_active = (
+                    np.where(t_all < (hi_eff_all - 0.8), fh, 0.0)
+                    if active_precond
+                    else np.zeros(self._n_zones, dtype=np.float64)
+                )
 
         cool_active_mask = (cool_err > 0.0) | (fc_active > 0.015)
         heat_active_mask = (heat_err > 0.0) | (fh_active > 0.015)
@@ -1298,6 +1770,8 @@ class TransferPolicy:
         for k in range(n_ne):
             i = self._nonempty_ahu[k]
             if unocc_frost_mode and not self.ahu_frost_active[i]:
+                continue
+            if ahu_asleep_ne is not None and ahu_asleep_ne[k]:
                 continue
             ctrl = self.ahu_controllers[i]
             any_c = bool(ahu_any_cool[k])
@@ -1349,10 +1823,11 @@ class TransferPolicy:
                             self._shut_ahu_off(i, discrete, ctrl)
                         continue
             elif not any_c and not any_h:
-                if unocc_frost_mode and self.ahu_is_on[i] and self.ahu_state_steps[i] < MIN_ON_STEPS:
+                is_ahu_frost = unocc_frost_mode or (ahu_frost_ne is not None and ahu_frost_ne[k])
+                if is_ahu_frost and self.ahu_is_on[i] and self.ahu_state_steps[i] < MIN_ON_STEPS:
                     self._hold_ahu_min_on_idle(i, continuous, discrete, ctrl)
                 else:
-                    self._shut_ahu_off(i, discrete, ctrl, clear_cool_int=unocc_frost_mode)
+                    self._shut_ahu_off(i, discrete, ctrl, clear_cool_int=is_ahu_frost)
                 continue
 
             oat = ahu_oats[i]
@@ -1627,6 +2102,9 @@ class TransferPolicy:
         if unocc_frost_mode:
             frost_ahu = np.array([self.ahu_frost_active[i] for i in self._nonempty_ahu], dtype=bool)
             active_sf = heat_err[frost_ahu[self._zone_ahu_idx]]
+            mean_sf = float(active_sf.mean()) if len(active_sf) > 0 else 0.0
+        elif ahu_asleep_ne is not None and ahu_asleep_ne.any():
+            active_sf = heat_err[(~ahu_asleep_ne)[self._zone_ahu_idx]]
             mean_sf = float(active_sf.mean()) if len(active_sf) > 0 else 0.0
         else:
             mean_sf = float(heat_err.mean()) if self._n_zones > 0 else 0.0
