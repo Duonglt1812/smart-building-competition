@@ -76,25 +76,37 @@ class PolicyConfig:
     lunch_guard_min: int = 45
     margin_heat_k: float = 0.30
     margin_cool_k: float = 0.35
-    coast_window_min: int = 10
+    coast_window_min: int = 5
     # Block 2: ASHRAE G36
     small_zone_boost: float = 0.10
     damper_full_k: float = 1.20
     reheat_full_k: float = 1.20
     max_heat_damper: float = 1.00
     cool_gain: float = 3.00
-    kp_ahu: float = 0.60
-    ki_ahu: float = 0.35
-    damper_starve_thresh: float = 0.85
+    kp_ahu: float = 0.78
+    ki_ahu: float = 0.58
+    damper_starve_thresh: float = 0.90
     p_step_up: float = 0.08
-    p_step_down: float = 0.04
+    p_step_down: float = 0.025
     reheat_expand_thresh: float = 0.65
     hws_min_frac: float = 0.75
     hws_hyst_k: float = 0.40
-    precool_tou_delta_k: float = 0.50
+    precool_tou_delta_k: float = 0.80
     # Block 3: Online RLS (integrated in Step 1.5 / 2.3)
     rls_forget_lambda: float = 0.995
     ramp_safety_factor: float = 1.05
+
+    @classmethod
+    def v21_defaults(cls) -> PolicyConfig:
+        """Return the original v2.1–v2.3 baseline defaults for bit-for-bit parity tests."""
+        return cls(
+            coast_window_min=10,
+            kp_ahu=0.60,
+            ki_ahu=0.35,
+            damper_starve_thresh=0.85,
+            p_step_down=0.04,
+            precool_tou_delta_k=0.50,
+        )
 
     def to_dict(self) -> dict:
         return asdict(self)
