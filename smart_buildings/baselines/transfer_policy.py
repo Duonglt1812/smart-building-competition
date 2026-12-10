@@ -87,6 +87,8 @@ class TransferPolicy:
         use_per_ahu_rls: bool | None = None,
         thermal_bank: Any | None = None,
         share_prior: bool = True,
+        use_economic_mpc: bool | None = None,
+        economic_planner: Any | None = None,
     ) -> None:
         self.metadata = building_meta_data
         self.action_spec = action_spec
@@ -185,6 +187,25 @@ class TransferPolicy:
                     )
                 except ImportError:
                     self._thermal_estimator = None
+        if use_economic_mpc is False or self.n_ahu < 1 or self._n_zones < 1:
+            self.use_economic_mpc = False
+        elif use_economic_mpc is True or economic_planner is not None:
+            self.use_economic_mpc = True
+        else:
+            self.use_economic_mpc = bool(self.use_per_ahu_rls)
+
+        self._economic_planner: Any | None = None
+        if self.use_economic_mpc:
+            if economic_planner is not None:
+                self._economic_planner = economic_planner
+            else:
+                try:
+                    from smart_buildings.baselines.economic_mpc import GreyBoxEconomicPlanner
+
+                    self._economic_planner = GreyBoxEconomicPlanner()
+                except ImportError:
+                    self._economic_planner = None
+                    self.use_economic_mpc = False
         self.reset()
 
     def _compute_room_area_scales(self) -> dict[str, float]:
@@ -436,6 +457,10 @@ class TransferPolicy:
             self._thermal_estimator.reset()
         if self._thermal_bank is not None and hasattr(self._thermal_bank, "reset"):
             self._thermal_bank.reset()
+        if hasattr(self, "_economic_planner") and self._economic_planner is not None and hasattr(
+            self._economic_planner, "reset"
+        ):
+            self._economic_planner.reset()
 
     def _set_ahu_run(
         self, i: int, on: bool, discrete: np.ndarray, ctrl: dict[str, Any]
@@ -1492,6 +1517,9 @@ class TransferPolicy:
 
         ahu_asleep_ne: np.ndarray | None = None
         ahu_frost_ne: np.ndarray | None = None
+        ahu_heat_p_cap_norm = np.full(n_ne, HEAT_PRESSURE_CAP_NORM, dtype=np.float64)
+        ahu_eff_margin_cool_ne: np.ndarray | None = None
+        ahu_eff_margin_heat_ne: np.ndarray | None = None
 
         # Fast path when all AHUs are in unoccupied frost monitoring mode.
         if unocc_frost_mode:
@@ -1621,6 +1649,95 @@ class TransferPolicy:
                         lo_eff_all = np.where(relax_z, lo_eff_l, lo_eff_all)
                         hi_eff_all = np.where(relax_z, hi_eff_l, hi_eff_all)
 
+                    if (
+                        self.use_economic_mpc
+                        and self._economic_planner is not None
+                        and mode == SupervisoryMode.OCCUPIED
+                    ):
+                        s_lo_raw_err = np.maximum(0.0, s_lo_all - t_all)
+                        ahu_max_h_raw_ne = np.maximum.reduceat(s_lo_raw_err, starts)
+                        ahu_h_frac_raw_ne = np.add.reduceat((s_lo_raw_err > 0.0).astype(np.float64), starts) / n_z_arr
+                        ahu_max_h_full = np.zeros(self.n_ahu, dtype=np.float64)
+                        ahu_h_frac_full = np.zeros(self.n_ahu, dtype=np.float64)
+                        ahu_max_h_full[self._nonempty_ahu_arr] = ahu_max_h_raw_ne
+                        ahu_h_frac_full[self._nonempty_ahu_arr] = ahu_h_frac_raw_ne
+                        occ_state = (
+                            self.supervisor._is_occupied(num_occ, comfort_now=comfort_now)
+                            if self.use_rls
+                            else (num_occ > 1e-3 if num_occ is not None else None)
+                        )
+                        rem_occ_min = float(
+                            (self.supervisor.workday_steps - self.supervisor.steps_in_comfort) * STEP_MINUTES
+                            if comfort_now
+                            else -1
+                        )
+                        max_h_glob_raw = float(ahu_max_h_raw_ne.max()) if n_ne > 0 else 0.0
+                        econ_targets = self._economic_planner.compute_targets(
+                            sched,
+                            t_all,
+                            s_lo_all,
+                            s_hi_all,
+                            ahu_oats,
+                            occ_state,
+                            self._thermal_bank,
+                            zone_ahu_idx=self._zone_ahu_idx,
+                            nonempty_ahu=self._nonempty_ahu_arr,
+                            n_ahu=self.n_ahu,
+                            base_lo_eff=lo_eff_all,
+                            base_hi_eff=hi_eff_all,
+                            z_boost=self._z_boost,
+                            ahu_max_heat_err=ahu_max_h_full,
+                            ahu_heat_zone_frac=ahu_h_frac_full,
+                            remaining_min=rem_occ_min,
+                            comfort_now=comfort_now,
+                            seen_occupant_today=self.supervisor.seen_occupant_today,
+                            max_heat_global=max_h_glob_raw,
+                            oat_ema=self._oat_ema,
+                            morning_start_hour=self.morning_start_hour,
+                        )
+                        econ_lo = np.asarray(econ_targets.lo_eff, dtype=np.float64)
+                        econ_hi = np.asarray(econ_targets.hi_eff, dtype=np.float64)
+                        if (
+                            econ_lo.shape == (self._n_zones,)
+                            and econ_hi.shape == (self._n_zones,)
+                            and np.isfinite(econ_lo).all()
+                            and np.isfinite(econ_hi).all()
+                        ):
+                            econ_lo = np.clip(econ_lo, s_lo_all - 0.15, s_lo_all + 0.80)
+                            econ_hi = np.clip(econ_hi, s_hi_all - 1.20, s_hi_all + 0.15)
+                            bad_band = econ_lo >= (econ_hi - 0.10)
+                            if np.any(bad_band):
+                                mid_e = 0.5 * (s_lo_all + s_hi_all)
+                                econ_lo = np.where(bad_band, mid_e - 0.05, econ_lo)
+                                econ_hi = np.where(bad_band, mid_e + 0.05, econ_hi)
+                            if ahu_lunch_relax_ne is not None and ahu_lunch_relax_ne.any():
+                                relax_z = ahu_lunch_relax_ne[self._zone_ahu_idx]
+                                lo_eff_all = np.where(relax_z, lo_eff_all, econ_lo)
+                                hi_eff_all = np.where(relax_z, hi_eff_all, econ_hi)
+                            else:
+                                lo_eff_all = econ_lo
+                                hi_eff_all = econ_hi
+                            ahu_eff_margin_heat_ne = np.minimum.reduceat(
+                                np.maximum(0.0, lo_eff_all - s_lo_all), starts
+                            )
+                            ahu_eff_margin_cool_ne = np.minimum.reduceat(
+                                np.maximum(0.0, s_hi_all - hi_eff_all), starts
+                            )
+                        econ_pa = np.asarray(econ_targets.max_heat_pa, dtype=np.float64)
+                        if econ_pa.shape == (self.n_ahu,) and np.isfinite(econ_pa).all():
+                            clamped_pa = np.clip(
+                                econ_pa[self._nonempty_ahu_arr],
+                                MIN_STATIC_PRESSURE_PA,
+                                STATIC_PRESSURE_MAX_PA,
+                            )
+                            ahu_heat_p_cap_norm = 2.0 * (clamped_pa / STATIC_PRESSURE_MAX_PA) - 1.0
+                        if self.use_v23_bleed and bool(econ_targets.tank_bleed_active):
+                            tank_bleed_active = True
+                            if hws_tank_temp_k is None and self.hws_temp_sensor_idx is not None:
+                                raw_tw = float(obs_arr[self.hws_temp_sensor_idx])
+                                if math.isfinite(raw_tw) and 280.0 <= raw_tw <= 380.0:
+                                    hws_tank_temp_k = raw_tw
+
         # Building-wide vectorized zone errors and AHU reductions in one C pass.
         signed_cool = t_all - hi_eff_all
         cool_err = np.maximum(0.0, signed_cool)
@@ -1629,6 +1746,13 @@ class TransferPolicy:
         ahu_max_signed_cool = np.maximum.reduceat(signed_cool, starts)
         ahu_max_cool = np.maximum.reduceat(cool_err, starts)
         ahu_max_heat = np.maximum.reduceat(heat_err, starts)
+        if self.use_economic_mpc and active_precond:
+            emerg_pre = np.clip((ahu_max_heat - 2.0) / 2.0, 0.0, 1.0)
+            ahu_heat_p_cap_norm = np.where(
+                emerg_pre > 0.0,
+                np.maximum(ahu_heat_p_cap_norm, -0.50 + emerg_pre * 0.90),
+                ahu_heat_p_cap_norm,
+            )
         ahu_inside_mean = (
             ne_mean_cached if ne_mean_cached is not None else (np.add.reduceat(t_all, starts) / n_z_arr)
         )
@@ -1782,18 +1906,25 @@ class TransferPolicy:
             if active_hold_mode:
                 min_chr = float(ahu_min_cool_hr[k])
                 min_hhr = float(ahu_min_heat_hr[k])
+                base_cool_m = (
+                    float(ahu_eff_margin_cool_ne[k])
+                    if (self.use_economic_mpc and ahu_eff_margin_cool_ne is not None)
+                    else self.cfg.margin_cool_k
+                )
                 cool_enter_margin = (
-                    min(COAST_ENTER_MARGIN_K, self.cfg.margin_cool_k)
+                    min(COAST_ENTER_MARGIN_K, base_cool_m)
                     if self.use_v23_bleed
                     else COAST_ENTER_MARGIN_K
                 )
+                heat_enter_margin = COAST_ENTER_MARGIN_K
                 cool_wake_margin = (
                     min(COAST_WAKE_MARGIN_K, 0.7 * cool_enter_margin)
                     if self.use_v23_bleed
                     else COAST_WAKE_MARGIN_K
                 )
+                heat_wake_margin = COAST_WAKE_MARGIN_K
                 if self.ahu_coasting[i]:
-                    stay_off = (min_chr > cool_wake_margin and min_hhr > COAST_WAKE_MARGIN_K) or (
+                    stay_off = (min_chr > cool_wake_margin and min_hhr > heat_wake_margin) or (
                         self.ahu_state_steps[i] < MIN_OFF_STEPS and min_chr > 0.0 and min_hhr > 0.0
                     )
                     if stay_off:
@@ -1809,7 +1940,7 @@ class TransferPolicy:
                         and max_c == 0.0
                         and max_h == 0.0
                         and min_chr >= cool_enter_margin
-                        and min_hhr >= COAST_ENTER_MARGIN_K
+                        and min_hhr >= heat_enter_margin
                         and ((not any_c and not any_h) or ahu_base_flow[k] < OFF_CYCLE_ENTER_MULT * min_ahu_flow_200)
                     ):
                         self.ahu_coasting[i] = True
@@ -1833,7 +1964,10 @@ class TransferPolicy:
             oat = ahu_oats[i]
             hot_oat = (oat is not None) and (oat > c_hi_win)
             ahu_hot_oat[k] = hot_oat
-            ignore_mild_hot_heat = hot_oat and max_h < hws_hyst_k
+            if self.use_economic_mpc and hot_oat and oat > c_hi_win + 2.0:
+                ignore_mild_hot_heat = (max_h < 0.90) or (max_c > 0.0)
+            else:
+                ignore_mild_hot_heat = hot_oat and max_h < hws_hyst_k
             cool_dominates = any_c and (
                 (not any_h) or ignore_mild_hot_heat or (max_c > 0.0 and max_c >= 0.8 * max_h)
             )
@@ -1918,7 +2052,11 @@ class TransferPolicy:
         mixed_heat = z_is_cool & heat_active_mask & (~cool_active_mask)
         if np.any(mixed_heat):
             hot_z = ahu_hot_oat[self._zone_ahu_idx]
-            sig_mixed = mixed_heat & ((~hot_z) | (heat_err >= hws_hyst_k))
+            if self.use_economic_mpc:
+                hot_heat_guard = np.where(hot_z, np.maximum(hws_hyst_k, 0.90), 0.0)
+                sig_mixed = mixed_heat & (heat_err >= hot_heat_guard)
+            else:
+                sig_mixed = mixed_heat & ((~hot_z) | (heat_err >= hws_hyst_k))
             if np.any(sig_mixed):
                 r_mixed = np.clip(
                     np.maximum(
@@ -2062,8 +2200,9 @@ class TransferPolicy:
                         u = self._t_sup_to_norm(c_hi_win - 0.5)
 
                 p_norm = self.ahu_pressure_norm[i]
+                p_cap_norm = float(ahu_heat_p_cap_norm[k])
                 if heat_starve_arr[k]:
-                    p_norm = min(HEAT_PRESSURE_CAP_NORM, p_norm + self.cfg.p_step_up)
+                    p_norm = min(p_cap_norm, p_norm + self.cfg.p_step_up)
                 else:
                     p_norm = max(-1.0, p_norm - self.cfg.p_step_down)
                 self.ahu_pressure_norm[i] = p_norm
