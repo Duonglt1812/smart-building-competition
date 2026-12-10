@@ -51,10 +51,10 @@ def _scenario_grid_size(cfg_dir: Path) -> int:
 
 
 def _run_scenario(
-    args: tuple[str, str, str, int, bool, int]
+    args: tuple[str, str, str, int, bool, int, str | None]
 ) -> tuple[str, str, float, int, float, bool]:
     _configure_worker_env()
-    cfg_dir_str, results_dir_str, policy_key, num_steps, force, log_every = args
+    cfg_dir_str, results_dir_str, policy_key, num_steps, force, log_every, config_json_str = args
     cfg_dir = Path(cfg_dir_str)
     results_dir = Path(results_dir_str)
     scenario_key = f"{cfg_dir.parent.name}/{cfg_dir.name}"
@@ -97,7 +97,18 @@ def _run_scenario(
 
     building_meta_data = create_building_meta_data(env, cfg_dir)
     action_spec = env.action_spec()
-    policy = initialize_policy(POLICY_MAP[policy_key], building_meta_data, action_spec)
+    if config_json_str is not None:
+        if policy_key != "transfer":
+            raise ValueError("--config is only supported with policy='transfer'")
+        from smart_buildings.baselines.g36_components import PolicyConfig
+        from smart_buildings.baselines.transfer_policy import TransferPolicy
+
+        cfg_data = json.loads(Path(config_json_str).read_text(encoding="utf-8"))
+        policy = TransferPolicy(
+            building_meta_data, action_spec, config=PolicyConfig.from_dict(cfg_data)
+        )
+    else:
+        policy = initialize_policy(POLICY_MAP[policy_key], building_meta_data, action_spec)
     policy_name = get_policy_name(policy, policy_key)
 
     tracker.reset()
@@ -168,6 +179,7 @@ def main() -> int:
     parser.add_argument("--weathers", nargs="*", default=None)
     parser.add_argument("--steps", type=int, default=8640)
     parser.add_argument("--workers", type=int, default=6)
+    parser.add_argument("--config", type=Path, default=None, help="Optional PolicyConfig JSON path for transfer policy")
     parser.add_argument("--log-every", type=int, default=1000, help="Worker progress log interval in steps")
     parser.add_argument("--force", action="store_true", help="Re-run even if summary.json exists")
     args = parser.parse_args()
@@ -201,8 +213,9 @@ def main() -> int:
     plt.figure()
     plt.close()
 
+    config_str = str(args.config.resolve()) if args.config is not None else None
     tasks = [
-        (str(d), str(args.results_dir), pk, args.steps, args.force, args.log_every)
+        (str(d), str(args.results_dir), pk, args.steps, args.force, args.log_every, config_str)
         for d in config_dirs
         for pk in policy_keys
     ]

@@ -36,4 +36,4 @@ scenarios:
 - building: building_train_4
   weather: atlanta_4
 - building: building_train_8
-  weather: denver_7
+  weather: atlanta_7

@@ -1,1 +1,2 @@
 version,date,commit_hash,train_30_score,holdout_12_score,public_lb_score,occ_loss,unocc_loss,avg_ms_per_step,est_kaggle_hours,notes
+v2.3,2026-12-09,24e43b8,0.00820775,0.00876027,,1909.9205,189.9925,57.8563,4.1657,24e43b8 identifies the v2.3 policy release. Recomputed from saved local 8640-step runs. Loss and timing use Train 30. Runtime is a serial extrapolation from local step timing.
