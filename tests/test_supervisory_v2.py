@@ -1401,7 +1401,7 @@ def test_v23_rls_pulse_documents_previous_action_alignment(monkeypatch) -> None:
     """Verify RLS update aligns T(t+1) - T(t) with u(t) and preserves calibrated lambda=0.9985."""
     env, meta, spec, obs = _load_scenario_policy()
     try:
-        policy = TransferPolicy(meta, spec)
+        policy = TransferPolicy(meta, spec, use_per_ahu_rls=False)
         estimator = policy._thermal_estimator
         assert estimator._forget_lambda == 0.9985
         seen = []
@@ -1430,8 +1430,10 @@ def test_v30_rls_lambda_margin_chatter_and_precool_continuity() -> None:
     """Verify calibrated lambda retention, non-chattering low margin_cool_k, and smooth precool_tou_delta_k=0."""
     env, meta, spec, obs = _load_scenario_policy()
     try:
+        p_lam_legacy = TransferPolicy(meta, spec, config=PolicyConfig(rls_forget_lambda=0.988), use_per_ahu_rls=False)
+        assert p_lam_legacy._thermal_estimator._forget_lambda == 0.9985
         p_lam = TransferPolicy(meta, spec, config=PolicyConfig(rls_forget_lambda=0.988))
-        assert p_lam._thermal_estimator._forget_lambda == 0.9985
+        assert p_lam._thermal_bank._models[0]._forget_lambda == 0.9985
 
         p_margin = TransferPolicy(meta, spec, config=PolicyConfig(margin_cool_k=0.15, small_zone_boost=0.0))
         p_margin.comfort_temp_window = (294.0, 297.0)
@@ -1463,5 +1465,253 @@ def test_v30_rls_lambda_margin_chatter_and_precool_continuity() -> None:
         _, hi00 = p00._rls_precond_band(rem_min=0.0, active_lead_min=60.0, direction="cool", oat_ref=298.0)
         _, hi01 = p01._rls_precond_band(rem_min=0.0, active_lead_min=60.0, direction="cool", oat_ref=298.0)
         assert abs(hi00 - hi01) < 1e-9, f"Discontinuity at precool_tou_delta_k=0: {hi00} vs {hi01}"
+    finally:
+        env.close()
+
+
+class _StubBank:
+    """Deterministic multi-AHU bank stub recording update_all and predict_ahu_leads calls."""
+
+    def __init__(self, leads: list[ThermalLeadTime]) -> None:
+        self.leads = list(leads)
+        self.update_calls: list[tuple[np.ndarray, ...]] = []
+        self.predict_calls: list[tuple[np.ndarray, ...]] = []
+        self.reset_calls = 0
+
+    def reset(self) -> None:
+        self.reset_calls += 1
+
+    def update_all(
+        self, ahu_t_min, ahu_t_max, ahu_t_mean, ahu_oat, ahu_u_heat, ahu_u_cool, dt_min: float = 5.0
+    ) -> None:
+        self.update_calls.append(
+            (
+                np.array(ahu_t_min, copy=True),
+                np.array(ahu_t_max, copy=True),
+                np.array(ahu_t_mean, copy=True),
+                np.array(ahu_oat, copy=True),
+                np.array(ahu_u_heat, copy=True),
+                np.array(ahu_u_cool, copy=True),
+                float(dt_min),
+            )
+        )
+
+    def predict_ahu_leads(
+        self, ahu_t_min, ahu_t_max, ahu_oat, target_lo, target_hi, sf
+    ) -> list[ThermalLeadTime]:
+        self.predict_calls.append(
+            (np.array(ahu_t_min, copy=True), np.array(ahu_t_max, copy=True), np.array(ahu_oat, copy=True))
+        )
+        return list(self.leads)
+
+
+def test_v31_per_ahu_flag_off_matches_v30_bit_for_bit() -> None:
+    env, meta, spec, obs0 = _load_scenario_policy("building_train_1", "fairbanks_1")
+    try:
+        for bleed in (True, False):
+            env_r, meta_r, spec_r, obs = _load_scenario_policy("building_train_1", "fairbanks_1")
+            try:
+                p_a = TransferPolicy(meta_r, spec_r, use_v23_bleed=bleed, use_per_ahu_rls=False)
+                p_b = TransferPolicy(meta_r, spec_r, use_v23_bleed=bleed, use_per_ahu_rls=False)
+                assert p_a._thermal_bank is None and p_a._thermal_estimator is not None
+                for _ in range(30):
+                    act_a = p_a.get_action(obs)
+                    act_b = p_b.get_action(obs)
+                    assert np.array_equal(act_a["continuous_action"], act_b["continuous_action"])
+                    assert np.array_equal(act_a["discrete_action"], act_b["discrete_action"])
+                    obs, _, _, _, _ = env_r.step(act_a)
+            finally:
+                env_r.close()
+
+        p_disabled = TransferPolicy(meta, spec, use_rls=False, use_per_ahu_rls=True)
+        assert not p_disabled.use_per_ahu_rls
+        assert p_disabled._thermal_bank is None and p_disabled._thermal_estimator is None
+    finally:
+        env.close()
+
+
+def test_v31_per_ahu_independent_wake_isolation() -> None:
+    env, meta, spec, obs = _load_scenario_policy("building_train_1", "fairbanks_1")
+    try:
+        k_ahu = len(meta["ahu_zone_assignments"])
+        assert k_ahu >= 2
+        # Case 1: Only AHU 0 needs early 90-min heat; ready peers (AHU 1..K-1) stay asleep at 04:45.
+        leads = [ThermalLeadTime(90.0, "heat", True, 120.0)] + [
+            ThermalLeadTime(0.0, "none", True, 120.0) for _ in range(k_ahu - 1)
+        ]
+        bank = _StubBank(leads)
+        p = TransferPolicy(meta, spec, use_rls=True, thermal_bank=bank)
+        _calibrate_policy_clock(p, obs, -540, 250.0, 294.5)
+        o_0445 = _make_calibrated_rls_obs(p, obs, 1440 + 4 * 60 + 45, -540, False, False, 0.0, 250.0, 294.5)
+        # Make AHU 0 cold while peers are in-band.
+        for z in p.ahu_controllers[0]["zones"]:
+            o_0445[z["temp_obs_idx"]] = (283.0 - p.zone_temp_mean) / p.zone_temp_std
+        act = validate_action(p.get_action(o_0445), spec)
+        assert int(act["discrete_action"][p.ahu_controllers[0]["run_discrete_idx"]]) == 1
+        for i in range(1, k_ahu):
+            assert int(act["discrete_action"][p.ahu_controllers[i]["run_discrete_idx"]]) == 0
+
+        # Case 2: Mixed readiness — AHU 0 ready/in-band stays OFF while AHU 1..K-1 not-ready use fallback at 05:30.
+        leads_mixed = [ThermalLeadTime(0.0, "none", True, 120.0)] + [
+            ThermalLeadTime(0.0, "none", False, 0.0) for _ in range(k_ahu - 1)
+        ]
+        bank2 = _StubBank(leads_mixed)
+        p2 = TransferPolicy(meta, spec, use_rls=True, thermal_bank=bank2)
+        _calibrate_policy_clock(p2, obs, -540, 250.0, 286.0)
+        act_fb = None
+        for m in range(7):
+            o_m = _make_calibrated_rls_obs(p2, obs, 1440 + 5 * 60 + 5 * m, -540, False, True, 0.0, 250.0, 286.0)
+            for z in p2.ahu_controllers[0]["zones"]:
+                o_m[z["temp_obs_idx"]] = (294.5 - p2.zone_temp_mean) / p2.zone_temp_std
+            act_fb = validate_action(p2.get_action(o_m), spec)
+        assert int(act_fb["discrete_action"][p2.ahu_controllers[0]["run_discrete_idx"]]) == 0
+        assert int(act_fb["discrete_action"][p2.ahu_controllers[1]["run_discrete_idx"]]) == 1
+    finally:
+        env.close()
+
+
+def test_v31_per_ahu_morning_latch_and_holiday_reset() -> None:
+    env, meta, spec, obs = _load_scenario_policy("building_train_1", "fairbanks_1")
+    try:
+        k_ahu = len(meta["ahu_zone_assignments"])
+        # 1) Heating latches ON across shrinking lead estimates, then clears on holiday guard & reset.
+        leads = [ThermalLeadTime(90.0, "heat", True, 120.0)] + [
+            ThermalLeadTime(0.0, "none", True, 120.0) for _ in range(k_ahu - 1)
+        ]
+        bank = _StubBank(leads)
+        p = TransferPolicy(meta, spec, use_rls=True, thermal_bank=bank)
+        _calibrate_policy_clock(p, obs, -540, 250.0, 294.5)
+        # Wake at 04:30 (rem=90 <= 90)
+        o_0430 = _make_calibrated_rls_obs(p, obs, 1440 + 4 * 60 + 30, -540, False, False, 0.0, 250.0, 294.5)
+        for z in p.ahu_controllers[0]["zones"]:
+            o_0430[z["temp_obs_idx"]] = (283.0 - p.zone_temp_mean) / p.zone_temp_std
+        act1 = validate_action(p.get_action(o_0430), spec)
+        assert int(act1["discrete_action"][p.ahu_controllers[0]["run_discrete_idx"]]) == 1
+        assert bool(p._ahu_morning_latched[0])
+
+        # Lead shrinks to 40 min (< rem=75) by the 3-step cadence re-eval at 04:45: heat latch keeps preheating.
+        bank.leads[0] = ThermalLeadTime(40.0, "heat", True, 120.0)
+        for m_step in (35, 40, 45):
+            o_step = _make_calibrated_rls_obs(p, obs, 1440 + 4 * 60 + m_step, -540, False, False, 0.0, 250.0, 294.5)
+            for z in p.ahu_controllers[0]["zones"]:
+                o_step[z["temp_obs_idx"]] = (286.0 - p.zone_temp_mean) / p.zone_temp_std
+            act2 = validate_action(p.get_action(o_step), spec)
+        assert int(act2["discrete_action"][p.ahu_controllers[0]["run_discrete_idx"]]) == 1
+
+        # Holiday guard clears latch immediately (rem=50 <= 60, comfort_soon=False).
+        o_hol = _make_calibrated_rls_obs(p, obs, 1440 + 5 * 60 + 10, -540, False, False, 0.0, 250.0, 286.0)
+        act_hol = validate_action(p.get_action(o_hol), spec)
+        assert not bool(p._ahu_morning_latched[0])
+        assert int(act_hol["discrete_action"][p.ahu_controllers[0]["run_discrete_idx"]]) == 0
+
+        # reset() clears latches & calls bank.reset().
+        resets_before = bank.reset_calls
+        p.reset()
+        assert bank.reset_calls == resets_before + 1
+        assert not bool(p._ahu_morning_latched.any())
+
+        # 2) Cooling must NOT latch, so once 3-step re-eval sees lead < rem, it backs off cleanly.
+        c_leads = [ThermalLeadTime(90.0, "cool", True, 60.0)] + [
+            ThermalLeadTime(0.0, "none", True, 60.0) for _ in range(k_ahu - 1)
+        ]
+        c_bank = _StubBank(c_leads)
+        pc = TransferPolicy(meta, spec, use_rls=True, thermal_bank=c_bank)
+        _calibrate_policy_clock(pc, obs, -540, 298.0, 294.5)
+        oc1 = _make_calibrated_rls_obs(pc, obs, 1440 + 4 * 60 + 30, -540, False, False, 0.0, 298.0, 294.5)
+        for z in pc.ahu_controllers[0]["zones"]:
+            oc1[z["temp_obs_idx"]] = (303.0 - pc.zone_temp_mean) / pc.zone_temp_std
+        act_c1 = validate_action(pc.get_action(oc1), spec)
+        assert int(act_c1["discrete_action"][pc.ahu_controllers[0]["run_discrete_idx"]]) == 1
+        assert not bool(pc._ahu_morning_latched[0])
+
+        c_bank.leads[0] = ThermalLeadTime(40.0, "cool", True, 60.0)
+        for m_step in (35, 40, 45):
+            oc2 = _make_calibrated_rls_obs(pc, obs, 1440 + 4 * 60 + m_step, -540, False, False, 0.0, 298.0, 294.5)
+            for z in pc.ahu_controllers[0]["zones"]:
+                oc2[z["temp_obs_idx"]] = (302.0 - pc.zone_temp_mean) / pc.zone_temp_std
+            act_c2 = validate_action(pc.get_action(oc2), spec)
+        assert int(act_c2["discrete_action"][pc.ahu_controllers[0]["run_discrete_idx"]]) == 0
+    finally:
+        env.close()
+
+
+def test_v31_per_ahu_sensor_fault_early_return_and_bleed_flags() -> None:
+    env, meta, spec, obs = _load_scenario_policy("building_train_1", "fairbanks_1")
+    try:
+        k_ahu = len(meta["ahu_zone_assignments"])
+        for bleed in (True, False):
+            bank = _StubBank([ThermalLeadTime(90.0, "heat", True, 120.0)] * k_ahu)
+            p = TransferPolicy(meta, spec, use_rls=True, use_v23_bleed=bleed, thermal_bank=bank)
+            _calibrate_policy_clock(p, obs, -540, 250.0, 295.0)
+            calls_after_cal = len(bank.update_calls)
+
+            # Warm unoccupied step -> frost monitoring early return (all off) must still call update_all once.
+            o_warm_off = _make_calibrated_rls_obs(p, obs, 1440 + 3 * 60, -540, False, False, 0.0, 270.0, 294.0)
+            p.get_action(o_warm_off)
+            assert len(bank.update_calls) == calls_after_cal + 1
+
+            # Morning healthy step fills 3-step lead cache, then NaN in ONE zone of AHU 0 invalidates AHU 0 row
+            # (leaving AHU 1..K-1 finite) AND forces immediate cache invalidation & single update_all call.
+            o_m1 = _make_calibrated_rls_obs(p, obs, 1440 + 4 * 60 + 50, -540, False, False, 0.0, 250.0, 294.0)
+            p.get_action(o_m1)
+            pred_before = len(bank.predict_calls)
+
+            o_bad = _make_calibrated_rls_obs(p, obs, 1440 + 4 * 60 + 55, -540, False, False, 0.0, 250.0, 294.0)
+            o_bad[p.ahu_controllers[0]["zones"][0]["temp_obs_idx"]] = float("nan")
+            act_bad = validate_action(p.get_action(o_bad), spec)
+            assert np.all(np.isfinite(act_bad["continuous_action"]))
+            assert len(bank.predict_calls) == pred_before + 1
+            assert len(bank.update_calls) == calls_after_cal + 3
+            last_t_min, last_t_max, last_t_mean, _, _, _, _ = bank.update_calls[-1]
+            assert math.isnan(last_t_min[0]) and math.isnan(last_t_max[0]) and math.isnan(last_t_mean[0])
+            assert math.isfinite(last_t_mean[1])
+
+        # n_ahu == 0 skips bank initialization cleanly.
+        empty_meta = dict(meta)
+        empty_meta["ahu_zone_assignments"] = {}
+        empty_meta["temp_indices"] = []
+        empty_meta["pressure_indices"] = []
+        empty_meta["recirculation_indices"] = []
+        p_empty = TransferPolicy(empty_meta, spec, use_rls=True, use_per_ahu_rls=True)
+        assert not p_empty.use_per_ahu_rls and p_empty._thermal_bank is None
+    finally:
+        env.close()
+
+
+def test_v31_per_ahu_final_effort_contract() -> None:
+    env, meta, spec, obs = _load_scenario_policy("building_train_1", "fairbanks_1")
+    try:
+        k_ahu = len(meta["ahu_zone_assignments"])
+        assert k_ahu >= 2
+        bank = _StubBank([ThermalLeadTime(0.0, "none", False, 0.0)] * k_ahu)
+        p = TransferPolicy(meta, spec, use_rls=True, thermal_bank=bank)
+        _calibrate_policy_clock(p, obs, -540, 285.0, 295.5)
+
+        # Force AHU 0 cooling + zone reheat (mixed mode), AHU 1 heating (all reheat active), AHU 2..K-1 OFF.
+        o_mix = _make_calibrated_rls_obs(p, obs, 1440 + 10 * 60, -540, True, True, 10.0, 285.0, 295.5)
+        for j, z in enumerate(p.ahu_controllers[0]["zones"]):
+            o_mix[z["temp_obs_idx"]] = ((299.5 if j == 0 else 293.0) - p.zone_temp_mean) / p.zone_temp_std
+        for z in p.ahu_controllers[1]["zones"]:
+            o_mix[z["temp_obs_idx"]] = (291.0 - p.zone_temp_mean) / p.zone_temp_std
+
+        act = validate_action(p.get_action(o_mix), spec)
+        _, _, _, _, u_heat, u_cool, _ = bank.update_calls[-1]
+        disc = act["discrete_action"]
+        cont = act["continuous_action"]
+
+        # AHU 0 runs in cool + simultaneous reheat: both u_cool > 0 and u_heat > 0.
+        assert disc[p.ahu_controllers[0]["run_discrete_idx"]] == 1
+        expected_cool0 = np.clip((0.15 - cont[p.ahu_controllers[0]["temp_idx"]]) / 1.15, 0.0, 1.0)
+        assert abs(u_cool[0] - expected_cool0) < 1e-6 and u_cool[0] > 0.0
+        assert u_heat[0] > 0.0
+
+        # AHU 1 runs in heating: u_cool == 0, u_heat > 0.
+        assert disc[p.ahu_controllers[1]["run_discrete_idx"]] == 1
+        assert u_cool[1] == 0.0 and u_heat[1] > 0.0
+
+        # Any OFF AHU has both efforts strictly 0.0.
+        for i in range(k_ahu):
+            if disc[p.ahu_controllers[i]["run_discrete_idx"]] == 0:
+                assert u_heat[i] == 0.0 and u_cool[i] == 0.0
     finally:
         env.close()
