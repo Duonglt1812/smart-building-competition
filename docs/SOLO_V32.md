@@ -155,3 +155,19 @@ No full 30-scenario sweep was run, and the supplied Kaggle scoring notebook is
 still absent. Offline policy loading was verified; hosted scoring, quota,
 notebook runtime and leaderboard rank were not verified. No remote push,
 Kaggle submission or account/team change was performed.
+
+## Subsequent Kaggle packaging task
+
+At the user's request, `submission/kaggle_solo_submission.ipynb` packages
+experimental A explicitly (`candidate='a', enabled=True`), without changing
+any algorithm module or benchmark decision above. The user delegated the
+candidate choice; A was preferred for this experiment because W failed severe
+comfort guards. No Kaggle improvement is established for A.
+The exact Policy wrapper/import and `.run(competition_data_folder=...)` API
+were supplied by the user from group Version 380937315 after remote access to
+that notebook returned HTTP 404. Five policy modules are embedded and verified
+by hashes, while the official competition simulator/gateway stays in charge.
+See `submission/HUONG_DAN_NOP_KAGGLE.md` for upload and scoring steps and
+`submission/validation.json` for what was and was not tested. Offline adapter
+testing passed 576 real simulator steps; the hosted gateway/parquet test remains
+the Kaggle Run All step. The prior fallback selection remains s0.

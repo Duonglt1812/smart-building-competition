@@ -1,0 +1,16 @@
+{
+  "candidate": "a",
+  "enabled": true,
+  "source_commit": "20ecd6a1b9135dc59dc7d8a8ade0e2759a566373",
+  "group_reference": "duongtung1812/transferpolicy-notebook?scriptVersionId=380937315",
+  "api_verified_from": "Group import/wrapper/server cells pasted by user in this conversation",
+  "files": {
+    "g36_components.py": "79b750563da733762be51d9744d2959db5bda97b48fb618dd6b5adc3a59d9059",
+    "online_sysid.py": "7d40a1996f2a7b7697c1448fb25a0e32473c0a3e6142d59641556985efe81851",
+    "economic_mpc.py": "9e13f1280d825ec31a9474d8a223e752c5ce68e28852172a10e2b6997a16345e",
+    "transfer_policy.py": "2c6c52e38bc9a6f331af7d700c06546fb2168eb9194c9bf987b353a806020aeb",
+    "solo_policy.py": "e5cab181aa88e59a0ed099189151a8d2c971b736c1dedf4c59c2f33488768026",
+    "LICENSE": "3ddf9be5c28fe27dad143a5dc76eea25222ad1dd68934a047064e56ed2fa40c5",
+    "NOTICE": "7dce49fc795f5c276ade44d4dcb9fcfe1751facef55f8d11c03e990117812e87"
+  }
+}
