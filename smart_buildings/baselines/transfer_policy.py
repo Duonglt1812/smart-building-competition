@@ -421,6 +421,14 @@ class TransferPolicy:
     def name(self) -> str:
         return "transfer"
 
+    def _coasting_thresholds(
+        self, ahu_index: int, temperatures: np.ndarray, lower: np.ndarray,
+        upper: np.ndarray, oat: float | None, heat_margin: float,
+        defaults: tuple[float, float, float, float],
+    ) -> tuple[float, float, float, float]:
+        """Extension before action emission; retain v3.2 thresholds by default."""
+        return defaults
+
     def reset(self) -> None:
         self.ahu_pressure_norm = [-1.0] * self.n_ahu
         self.ahu_cool_integral = [0.0] * self.n_ahu
@@ -1923,6 +1931,19 @@ class TransferPolicy:
                     else COAST_WAKE_MARGIN_K
                 )
                 heat_wake_margin = COAST_WAKE_MARGIN_K
+                if (
+                    self.use_economic_mpc
+                    and mode == SupervisoryMode.OCCUPIED
+                    and ahu_eff_margin_heat_ne is not None
+                ):
+                    z_start, z_end = self._ahu_slices[i]
+                    (cool_enter_margin, heat_enter_margin,
+                     cool_wake_margin, heat_wake_margin) = self._coasting_thresholds(
+                        i, t_all[z_start:z_end], s_lo_all[z_start:z_end],
+                        s_hi_all[z_start:z_end], ahu_oats[i], float(ahu_eff_margin_heat_ne[k]),
+                        (cool_enter_margin, heat_enter_margin,
+                         cool_wake_margin, heat_wake_margin),
+                    )
                 if self.ahu_coasting[i]:
                     stay_off = (min_chr > cool_wake_margin and min_hhr > heat_wake_margin) or (
                         self.ahu_state_steps[i] < MIN_OFF_STEPS and min_chr > 0.0 and min_hhr > 0.0
