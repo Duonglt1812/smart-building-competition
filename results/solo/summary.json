@@ -1,0 +1,177 @@
+{
+  "baseline_sha": "c3aaa291888149f71a4e0523c34acbdba6e46b01",
+  "code_freeze_sha": "03a5afaccc6e2b0602f9dbb565bc740582e51158",
+  "branch": "solo/top150-v32",
+  "main_candidates_measured": 4,
+  "runs_recorded": 42,
+  "steps_recorded": 107136,
+  "tests": {
+    "personal_planner_rls_and_report_passed": 121,
+    "focused_v32_frost_and_cycling_passed": 6
+  },
+  "official_evaluator_crosscheck": {
+    "scenario": "building_train_2/singapore_1",
+    "steps": 2016,
+    "loss": 0.004586284641326139,
+    "difference": 0.0
+  },
+  "screening_2016": {
+    "a": {
+      "mean_loss": 0.01653669046906601,
+      "cvar20": 0.042688881764545855,
+      "J": 0.027208910910202475,
+      "worst_scenario": "building_train_1/fairbanks_1",
+      "max_occupied_zone_deviation_k": 5.725372314453125,
+      "severe_occupied_zone_steps": 3,
+      "improvement_percent": 0.2570390982406967,
+      "comfort_loss": 0.0023776668780851446,
+      "energy": 0.0326770868919084,
+      "carbon": 0.042873364866519326,
+      "action_mean_ms": 0.762464670132763,
+      "comfort_guard": true,
+      "passes_screen": false
+    },
+    "b": {
+      "mean_loss": 0.016675732732475506,
+      "cvar20": 0.04296104584491043,
+      "J": 0.027415994193703115,
+      "worst_scenario": "building_train_1/fairbanks_1",
+      "max_occupied_zone_deviation_k": 5.6942138671875,
+      "severe_occupied_zone_steps": 3,
+      "improvement_percent": -0.5816103926527871,
+      "comfort_loss": 0.002651542728880417,
+      "energy": 0.03260490281354578,
+      "carbon": 0.042819132735389974,
+      "action_mean_ms": 0.6700497891588817,
+      "comfort_guard": false,
+      "passes_screen": false
+    },
+    "h": {
+      "mean_loss": 0.016945375274653025,
+      "cvar20": 0.04409787031655498,
+      "J": 0.027969842853791768,
+      "worst_scenario": "building_train_1/fairbanks_1",
+      "max_occupied_zone_deviation_k": 5.501190185546875,
+      "severe_occupied_zone_steps": 1,
+      "improvement_percent": -2.2079905678259015,
+      "comfort_loss": 0.002771394543033991,
+      "energy": 0.03307724712115646,
+      "carbon": 0.04333544559715987,
+      "action_mean_ms": 0.7120596106355989,
+      "comfort_guard": false,
+      "passes_screen": false
+    },
+    "s0": {
+      "mean_loss": 0.016579305767104344,
+      "cvar20": 0.042688881764545855,
+      "J": 0.027251526208240808,
+      "worst_scenario": "building_train_1/fairbanks_1",
+      "max_occupied_zone_deviation_k": 5.725372314453125,
+      "severe_occupied_zone_steps": 3,
+      "improvement_percent": 0.0,
+      "comfort_loss": 0.0024492904305192824,
+      "energy": 0.03267612386837625,
+      "carbon": 0.042872533718141745,
+      "action_mean_ms": 0.6766630703175849,
+      "comfort_guard": true,
+      "passes_screen": false
+    },
+    "w": {
+      "mean_loss": 0.016510004786961678,
+      "cvar20": 0.042474938745903676,
+      "J": 0.027128739473437597,
+      "worst_scenario": "building_train_1/fairbanks_1",
+      "max_occupied_zone_deviation_k": 5.486572265625,
+      "severe_occupied_zone_steps": 3,
+      "improvement_percent": 0.41799687584126444,
+      "comfort_loss": 0.002432399346071957,
+      "energy": 0.03248975884982414,
+      "carbon": 0.042763067026546725,
+      "action_mean_ms": 0.6912407118577557,
+      "comfort_guard": false,
+      "passes_screen": false
+    }
+  },
+  "holdout_a_2016": {
+    "a": {
+      "mean_loss": 0.003522137258236009,
+      "cvar20": 0.006922424599155969,
+      "J": 0.005252743408025001,
+      "worst_scenario": "building_train_4/singapore_3",
+      "max_occupied_zone_deviation_k": 1.86334228515625,
+      "severe_occupied_zone_steps": 0,
+      "improvement_percent": -0.439182322329712,
+      "comfort_loss": 0.0004985626660194772,
+      "energy": 0.01216383057085993,
+      "carbon": 0.003951167744122676,
+      "action_mean_ms": 0.7085614252544897,
+      "comfort_guard": true,
+      "passes_screen": false
+    },
+    "s0": {
+      "mean_loss": 0.00350673629234929,
+      "cvar20": 0.006922424599155969,
+      "J": 0.0052373424421382824,
+      "worst_scenario": "building_train_4/singapore_3",
+      "max_occupied_zone_deviation_k": 1.86334228515625,
+      "severe_occupied_zone_steps": 0,
+      "improvement_percent": 0.0,
+      "comfort_loss": 0.0004731534579672739,
+      "energy": 0.012157167285422666,
+      "carbon": 0.003957053826282212,
+      "action_mean_ms": 0.6526629960943571,
+      "comfort_guard": true,
+      "passes_screen": false
+    }
+  },
+  "holdout_w_8640": {
+    "s0": {
+      "mean_loss": 0.014036981030541663,
+      "cvar20": 0.02395236750614829,
+      "J": 0.020025072907078736,
+      "worst_scenario": "building_train_8/fairbanks_8",
+      "max_occupied_zone_deviation_k": 5.57928466796875,
+      "severe_occupied_zone_steps": 11,
+      "improvement_percent": 0.0,
+      "comfort_loss": 0.00267575888761393,
+      "energy": 0.031257225962342,
+      "carbon": 0.030900402533058507,
+      "action_mean_ms": 0.5809912577116151,
+      "comfort_guard": true,
+      "passes_screen": false
+    },
+    "w": {
+      "mean_loss": 0.01404548265616549,
+      "cvar20": 0.02397021379462482,
+      "J": 0.020038036104821695,
+      "worst_scenario": "building_train_8/fairbanks_8",
+      "max_occupied_zone_deviation_k": 5.57916259765625,
+      "severe_occupied_zone_steps": 12,
+      "improvement_percent": -0.06056591232350694,
+      "comfort_loss": 0.0027268193043031587,
+      "energy": 0.031179761342269362,
+      "carbon": 0.030867194060932506,
+      "action_mean_ms": 0.5796937384179784,
+      "comfort_guard": false,
+      "passes_screen": false
+    }
+  },
+  "best_screening_candidate": "w",
+  "selected": "s0",
+  "selection_reason": "No candidate passes the 1% screening floor and all guards. A also regressed on untouched holdout. Preserve frozen baseline as fallback; keep all four candidates experimental.",
+  "kaggle": {
+    "user_provided_group_v32_reference": 0.01137,
+    "target": 0.00915,
+    "personal_score": null,
+    "personal_rank": null,
+    "submission_id": null,
+    "target_achieved": false,
+    "submitted_by_agent": false
+  },
+  "limitations": [
+    "No original Kaggle scoring notebook in the checkout; offline policy interface tested only.",
+    "No full 30-scenario sweep. Holdout A: 3 scenarios/2016 steps; W: 3 fresh scenarios/8640 steps.",
+    "Earliest screening runs have severe counts/maxima but not per-zone event identities.",
+    "Run git SHA is the frozen base HEAD plus recorded source SHA256, not a claim that dirty candidate code was in baseline."
+  ]
+}

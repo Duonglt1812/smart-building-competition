@@ -109,4 +109,49 @@ A is retained as experimental code, not promoted. It was not tuned on holdout.
 
 W's final 30-day holdout uses buildings 7/8, not previously used for candidate
 selection. No parameter changes will follow examination of that holdout.
-The final outcome is recorded after completion below.
+Results (each scenario 8640 steps): S0 mean **0.01403698103**, W mean
+**0.01404548266**, deterioration **0.0606%**. J rose from 0.02002507291 to
+0.02003803610. Occupied zone-steps above 5 K rose from 11 to 12, despite a
+slightly lower maximum occupied deviation (5.57916 versus 5.57928 K). W fails
+the comfort guard and is not promoted. Per-scenario loss:
+
+- building_train_8/fairbanks_8: S0 0.02395236751, W 0.02397021379.
+- building_train_8/phoenix_4: S0 0.01218040460, W 0.01218806319.
+- building_train_7/singapore_6: both 0.00597817099.
+
+Final selection: **s0 / frozen v3.2 fallback**. None of the four candidates
+qualifies to replace it. No further parameter change was made after full
+holdout. This sprint has **not achieved** the requested score improvement;
+there is no personal Kaggle score or submission ID to report.
+
+Code freeze commit: `03a5afaccc6e2b0602f9dbb565bc740582e51158` on the personal
+branch. Runs started from the baseline HEAD with candidate edits; their recorded
+`git_sha` is paired with a source SHA-256, rather than claiming the baseline
+commit itself contains the candidate. The final commit changes only evidence
+and notes. `main` remains at the frozen SHA.
+
+`results/solo/experiments.csv` records **42 runs / 107136 simulator steps**,
+without counting extra official-evaluator cross-checks or test steps. Its
+`comfort_loss` is positive (negative of the raw regret field in early summaries).
+`results/solo/candidates.json` keeps the exact policy/economic config and flags
+for every candidate. `results/solo/summary.json` contains the screening and
+holdout comparisons, decision, code SHA and limitations. These compact files
+are kept in Git; raw run trees and offline bundles remain local ignored output.
+
+Offline artifacts: `results/solo/frozen-s0-bundle/solo_policy.ipynb` is the
+fallback. `experimental-a-bundle` and `experimental-w-bundle` contain research
+versions, not recommended replacements. Each directory also has a zip and
+per-file SHA-256 manifest. Run the bootstrap in a fresh kernel before importing
+smart_buildings; it rejects cached modules to prevent silently using stale code.
+To reproduce a bundle from this commit:
+
+```powershell
+.\.venv-solo\Scripts\python.exe solo_package.py --candidate s0 --out results/solo/new-s0-bundle
+.\.venv-solo\Scripts\python.exe solo_package.py --candidate a --out results/solo/new-a-bundle
+.\.venv-solo\Scripts\python.exe solo_package.py --candidate w --out results/solo/new-w-bundle
+```
+
+No full 30-scenario sweep was run, and the supplied Kaggle scoring notebook is
+still absent. Offline policy loading was verified; hosted scoring, quota,
+notebook runtime and leaderboard rank were not verified. No remote push,
+Kaggle submission or account/team change was performed.
