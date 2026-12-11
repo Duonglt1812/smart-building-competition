@@ -367,6 +367,7 @@ class SupervisoryStateMachine:
         hour: int | None = None,
         lunch_recovery_active: bool = False,
         lunch_guard_min_override: float | None = None,
+        holiday_grace_min_override: float | None = None,
     ) -> SupervisoryMode:
         # Rising edge of scheduled workday resets daily holiday/occupancy counters.
         if comfort_now and not self.prev_comfort_now:
@@ -389,10 +390,15 @@ class SupervisoryStateMachine:
                 if hour is not None
                 else self.morning_start_hour + ((self.steps_in_comfort - 1) * self.step_minutes) // 60
             )
+            grace_min = (
+                float(self.cfg.holiday_grace_min)
+                if holiday_grace_min_override is None
+                else max(float(self.step_minutes), float(holiday_grace_min_override))
+            )
             if (
                 occ_present is False
                 and not self.seen_occupant_today
-                and self.steps_in_comfort * self.step_minutes >= self.cfg.holiday_grace_min
+                and self.steps_in_comfort * self.step_minutes >= grace_min
             ):
                 self.holiday_released_today = True
 
