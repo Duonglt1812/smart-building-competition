@@ -116,8 +116,8 @@ slightly lower maximum occupied deviation (5.57916 versus 5.57928 K). W fails
 the comfort guard and is not promoted. Per-scenario loss:
 
 - building_train_8/fairbanks_8: S0 0.02395236751, W 0.02397021379.
-- building_train_8/phoenix_4: S0 0.01218040460, W 0.01218806319.
-- building_train_7/singapore_6: both 0.00597817099.
+- building_train_8/phoenix_4: S0 0.01218040452, W 0.01218806311.
+- building_train_7/singapore_6: both 0.00597817106.
 
 Final selection: **s0 / frozen v3.2 fallback**. None of the four candidates
 qualifies to replace it. No further parameter change was made after full
