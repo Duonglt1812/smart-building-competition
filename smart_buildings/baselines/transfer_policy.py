@@ -17,6 +17,11 @@ from smart_buildings.baselines.g36_components import (
     ThermalLeadTime,
     ThermalLeadTimeEstimator,
 )
+from smart_buildings.baselines.paper_adaptive_mpc import (
+    PaperAdaptiveMPCPolicy,
+    Settings as PaperMPCSettings,
+    V4_ADAPTIVE_MPC_SETTINGS,
+)
 from smart_buildings.smart_control.simulator import building_utils
 
 # Native ranges matching bounded action normalizers in generated scenario configs.
@@ -89,6 +94,8 @@ class TransferPolicy:
         share_prior: bool = True,
         use_economic_mpc: bool | None = None,
         economic_planner: Any | None = None,
+        use_paper_mpc: bool = True,
+        paper_mpc_settings: PaperMPCSettings | None = None,
     ) -> None:
         self.metadata = building_meta_data
         self.action_spec = action_spec
@@ -96,6 +103,16 @@ class TransferPolicy:
         self.use_rls = bool(use_rls)
         self.use_v23_bleed = self.use_rls if use_v23_bleed is None else bool(use_v23_bleed)
         self.share_prior = bool(share_prior)
+        self.use_paper_mpc = bool(use_paper_mpc)
+        self._paper_mpc = (
+            PaperAdaptiveMPCPolicy(
+                building_meta_data,
+                action_spec,
+                config=paper_mpc_settings or V4_ADAPTIVE_MPC_SETTINGS,
+            )
+            if self.use_paper_mpc
+            else None
+        )
 
         self.comfort_temp_window = tuple(float(x) for x in building_meta_data["comfort_temp_window"])
         self.eco_temp_window = tuple(float(x) for x in building_meta_data["eco_temp_window"])
@@ -995,6 +1012,8 @@ class TransferPolicy:
         self._prev_u_cool = u_cool
 
     def get_action(self, obs: np.ndarray) -> dict[str, Any]:
+        if self._paper_mpc is not None:
+            return self._paper_mpc.get_action(obs)
         obs_arr = np.asarray(obs, dtype=np.float64)
         comfort_now, comfort_soon, num_occ, hour = self._read_schedule_signals(obs_arr)
         ne_min_cached: np.ndarray | None = None
