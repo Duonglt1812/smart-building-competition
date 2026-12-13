@@ -8,6 +8,8 @@ import pytest
 from smart_buildings.baselines import g36_components
 from smart_buildings.baselines.online_sysid import (
     OnlineThermalRLS,
+    PerAHUThermalBank,
+    _project_theta_metric,
     _rollout_minutes,
     _thermal_time_constant,
 )
@@ -357,3 +359,320 @@ def test_returns_exact_tv1_type(trained, lead_time_type):
     estimate = trained.predict_lead_time(288, 294, 291, 291, 296, 1.0)
     assert type(estimate) is lead_time_type is g36_components.ThermalLeadTime
     assert estimate.direction in {"heat", "cool", "none"}
+
+
+_CALIBRATED = dict(forget_lambda=0.9985, theta_prior=(0.0, 0.05, 0.08, -0.08),
+                   idle_leak=0.0005, bias_bound=0.08)
+
+
+def _update_bank_sample(bank, sample):
+    bank.update_all(*(np.full(bank.n_ahu, value) for value in sample[:6]), dt_min=sample[6])
+
+
+def _train_bank(bank, steps=520, **options):
+    for sample in _synthetic_episode(steps, **options):
+        _update_bank_sample(bank, sample)
+
+
+@pytest.mark.parametrize("n_ahu", [0, -1, 1.5, True])
+def test_bank_rejects_invalid_size(n_ahu):
+    with pytest.raises(ValueError, match="n_ahu"):
+        PerAHUThermalBank(n_ahu)
+
+
+@pytest.mark.parametrize("kwargs", [
+    {"theta_prior": (0, 1)}, {"theta_prior": (0, np.nan, .1, -.1)},
+    {"theta_prior": (0, -.1, .1, -.1)}, {"theta_prior": (0, 20, .1, -.1)},
+    {"theta_prior": (0, .05, -.1, -.1)}, {"theta_prior": (.2, .05, .1, -.1)},
+    {"idle_leak": -1}, {"idle_leak": np.nan}, {"bias_bound": -1},
+    {"sharing_strength": np.inf}, {"sharing_strength": 1.1},
+    {"max_gap_min": 0}, {"max_gap_min": np.nan}, {"forget_lambda": 0},
+])
+def test_bank_rejects_invalid_parameters(kwargs):
+    with pytest.raises(ValueError):
+        PerAHUThermalBank(2, **kwargs)
+
+
+@pytest.mark.parametrize("k", [1, 3, 9])
+def test_bank_without_sharing_matches_scalar_oracle(k):
+    bank = PerAHUThermalBank(k, share_prior=False, max_gap_min=10.0)
+    scalars = [OnlineThermalRLS(**_CALIBRATED) for _ in range(k)]
+    episodes = [iter(_synthetic_episode(420, seed=10+i, intervals=(3., 5., 7.))) for i in range(k)]
+    for _ in range(420):
+        rows = np.array([next(episode) for episode in episodes])
+        # Use a common elapsed interval; independent means, OAT and efforts.
+        # Oracle equivalence does not assume the generated trajectory is exact.
+        dt = rows[0, 6]
+        bank.update_all(*rows[:, :6].T, dt_min=dt)
+        for model, row in zip(scalars, rows):
+            model.update(*row[:6], dt_min=dt)
+    for i, scalar in enumerate(scalars):
+        np.testing.assert_allclose(bank.theta_scaled[i], scalar._theta, atol=1e-12)
+        np.testing.assert_allclose(bank.diagnostics()["covariance"][i], scalar._cov, atol=1e-12)
+        assert bank._models[i]._previous == scalar._previous
+        assert bank._models[i]._active_count == scalar._active_count
+        actual = bank.predict_ahu_leads(rows[:, 0], rows[:, 1], rows[:, 3], 291, 296, 1.05)[i]
+        expected = scalar.predict_lead_time(*rows[i, :2], rows[i, 3], 291, 296, 1.05)
+        assert (actual.lead_time_min, actual.direction, actual.is_ready) == (expected.lead_time_min, expected.direction, expected.is_ready)
+        assert actual.est_tau_min == pytest.approx(expected.est_tau_min, rel=1e-12)
+
+
+def test_bank_means_extrema_and_actions_are_ahu_local(monkeypatch):
+    bank = PerAHUThermalBank(2, share_prior=False)
+    recorded = [[], []]
+    for i, model in enumerate(bank._models):
+        monkeypatch.setattr(model, "_fit_transition", lambda x, y, i=i: recorded[i].append((x.copy(), y)))
+    bank.update_all([289, 299], [291, 301], [290, 300], [310, 280], [1, 0], [0, 1])
+    bank.update_all([289, 299], [291, 301], [290.25, 299.8], [270, 320], [0, 0], [0, 0])
+    bank.update_all([289, 299], [291, 301], [290.25, 299.8], [270, 320], [0, 0], [0, 0])
+    np.testing.assert_allclose(recorded[0][0][0], [1, 1, 1, 0])
+    np.testing.assert_allclose(recorded[1][0][0], [1, -1, 0, 1])
+    assert recorded[0][0][1] == pytest.approx(.25)
+    assert recorded[1][0][1] == pytest.approx(-.2)
+    assert recorded[0][1][0][2] == 0
+    assert recorded[1][1][0][3] == 0
+
+
+@pytest.mark.parametrize("field", range(6))
+def test_bank_shape_failure_is_atomic(field):
+    bank = PerAHUThermalBank(3)
+    args = [np.full(3, v) for v in (293, 295, 294, 285, .8, 0)]
+    args[field] = np.zeros(2)
+    with pytest.raises(ValueError, match="shape"):
+        bank.update_all(*args)
+    assert not bank.diagnostics()["valid_observations"].any()
+    assert all(model._elapsed_min is None for model in bank._models)
+
+
+@pytest.mark.parametrize("field,bad", [(0, np.nan), (1, np.inf), (2, 300),
+                                        (3, 20), (4, 1.1), (5, -.1)])
+def test_bank_invalid_ahu_does_not_corrupt_or_bridge_healthy_peer(field, bad):
+    bank = PerAHUThermalBank(2, share_prior=False)
+    args = [np.full(2, float(v)) for v in (293, 295, 294, 285, .8, 0)]
+    bank.update_all(*args)
+    broken = [v.copy() for v in args]
+    broken[field][0] = bad
+    bank.update_all(*broken)
+    assert bank.diagnostics()["latest_valid"].tolist() == [False, True]
+    bank.update_all(*args)
+    assert bank.diagnostics()["fitted_transitions"].tolist() == [0, 2]
+    np.testing.assert_array_equal(bank.theta_scaled[0], _CALIBRATED["theta_prior"])
+    assert bank.predict_ahu_leads([293, 293], [295, 295], 285, 291, 296, 1)[0].is_ready is False
+
+
+@pytest.mark.parametrize("dt", [0, -1, np.nan, np.inf, 10])
+def test_bank_unknown_or_long_gap_breaks_transition(dt):
+    bank = PerAHUThermalBank(1)
+    args = [[293], [295], [294], 285, [.8], [0]]
+    bank.update_all(*args)
+    bank.update_all(*args, dt_min=dt)
+    assert bank.diagnostics()["fitted_transitions"].tolist() == [0]
+    bank.update_all(*args)
+    assert bank.diagnostics()["fitted_transitions"].tolist() == [int(dt == 10)]
+
+
+def test_bank_empty_group_and_sensor_outage_age_but_do_not_fit():
+    bank = PerAHUThermalBank(2)
+    _train_bank(bank)
+    for _ in range(864):  # 72 hours of invalid samples for AHU 0.
+        bank.update_all([np.nan, 293], [np.nan, 295], [np.nan, 294], 294, [0, 0], [0, 0])
+    state = bank.diagnostics()
+    assert state["active_age_min"][0].tolist() == [4320, 4320]
+    assert state["prior_source"][0].tolist() == ["invalid", "invalid"]
+    assert not state["ready_by_direction"][0].any()
+    leads = bank.predict_ahu_leads([np.nan, 293], [np.nan, 295], 294, 291, 296, 1)
+    assert len(leads) == 2 and not leads[0].is_ready
+
+
+def test_bank_heterogeneous_models_learn_and_predict_independently():
+    bank = PerAHUThermalBank(2, share_prior=False, bias_bound=None)
+    truths = [np.array([-.01, .006, .48, -.38]), np.array([.01, .012, .26, -.52])]
+    episodes = [iter(_synthetic_episode(1800, theta=truth, seed=i)) for i, truth in enumerate(truths)]
+    for _ in range(1800):
+        rows = np.array([next(e) for e in episodes])
+        bank.update_all(*rows[:, :6].T)
+    np.testing.assert_allclose(bank.theta_physical, truths, atol=.004, rtol=.02)
+    results = bank.predict_ahu_leads([288, 292], [294, 299], [291, 300], [291, 291], [296, 296], [1, 1.2])
+    assert [r.direction for r in results] == ["heat", "cool"]
+    assert all(r.is_ready for r in results)
+    assert results[0].lead_time_min != results[1].lead_time_min
+
+
+def test_bank_shares_only_weak_gains_without_borrowing_certainty():
+    bank = PerAHUThermalBank(2, sharing_strength=.2)
+    independent = PerAHUThermalBank(2, share_prior=False)
+    for row in _synthetic_episode(520, theta=np.array([0, .004, .48, -.38])):
+        # Donor gets excitation, recipient remains idle at its own temperature.
+        args = [[row[0], 293], [row[1], 295], [row[2], 294], [row[3], 294],
+                [row[4], 0], [row[5], 0]]
+        bank.update_all(*args)
+        independent.update_all(*args)
+    state = bank.diagnostics()
+    reference = independent.diagnostics()
+    assert state["prior_source"][1].tolist() == ["shared", "shared"]
+    assert state["donor_count"][1].tolist() == [1, 1]
+    assert state["excited_transitions"][1].tolist() == [0, 0]
+    assert not state["ready_by_direction"][1].any()
+    np.testing.assert_array_equal(state["covariance"], reference["covariance"])
+    np.testing.assert_array_equal(state["excited_transitions"], reference["excited_transitions"])
+    np.testing.assert_allclose(bank.theta_scaled[:, :2], independent.theta_scaled[:, :2])
+    assert bank.theta_scaled[1, 2] > independent.theta_scaled[1, 2]
+    # A ready donor is untouched by sharing, and covariance arrays do not alias.
+    np.testing.assert_array_equal(bank.theta_scaled[0], independent.theta_scaled[0])
+    assert not np.shares_memory(bank._models[0]._cov, bank._models[1]._cov)
+
+
+def test_bank_donor_selection_is_order_independent_and_direction_specific():
+    banks = [PerAHUThermalBank(3, sharing_strength=.2) for _ in range(2)]
+    permutation = np.array([2, 0, 1])
+    for row in _synthetic_episode(520, heat_only=True):
+        args = np.array([[row[0], 293, 293], [row[1], 295, 295], [row[2], 294, 294],
+                         [row[3], 294, 294], [row[4], 0, 0], [row[5], 0, 0]])
+        banks[0].update_all(*args)
+        banks[1].update_all(*args[:, permutation])
+    np.testing.assert_allclose(banks[0].theta_scaled[permutation], banks[1].theta_scaled, atol=1e-13)
+    assert banks[0].diagnostics()["donor_count"][1].tolist() == [1, 0]
+
+
+def test_bank_no_donor_or_single_ahu_preserves_existing_anchor():
+    one = PerAHUThermalBank(1)
+    many = PerAHUThermalBank(3)
+    scalar = OnlineThermalRLS(**_CALIBRATED)
+    for row in _synthetic_episode(310, off=range(310)):
+        _update_bank_sample(one, row)
+        _update_bank_sample(many, row)
+        scalar.update(*row)
+    np.testing.assert_array_equal(one.theta_scaled[0], scalar._theta)
+    np.testing.assert_allclose(many.theta_scaled, np.tile(scalar._theta, (3, 1)), atol=1e-12, rtol=1e-12)
+    assert not many.diagnostics()["donor_count"].any()
+
+
+def test_bank_multiple_donors_have_no_iteration_order_feedback():
+    banks = [PerAHUThermalBank(4, sharing_strength=.2) for _ in range(2)]
+    permutation = np.array([3, 2, 1, 0])
+    episodes = [iter(_synthetic_episode(520, theta=np.array([0., .004, gain, -gain]), seed=i))
+                for i, gain in enumerate((.12, .2, .3))]
+    for _ in range(520):
+        rows = np.array([next(episode)[:6] for episode in episodes] + [(293, 295, 294, 294, 0, 0)])
+        banks[0].update_all(*rows.T)
+        banks[1].update_all(*rows[permutation].T)
+    np.testing.assert_allclose(banks[0].theta_scaled[permutation], banks[1].theta_scaled, atol=1e-13)
+    assert banks[0].diagnostics()["donor_count"][3].tolist() == [3, 3]
+
+
+def test_bank_snapshots_reset_and_prediction_are_side_effect_free():
+    bank = PerAHUThermalBank(3)
+    _train_bank(bank)
+    before = bank.diagnostics()
+    for _ in range(3):
+        leads = bank.predict_ahu_leads([288, 292, 291], [294, 299, 296], 294, 291, 296, 1)
+        assert [r.direction for r in leads] == ["heat", "cool", "none"]
+        assert all(r.is_ready for r in leads)
+    for key, value in before.items():
+        np.testing.assert_array_equal(value, bank.diagnostics()[key])
+        value[:] = 0
+    bank.theta_scaled[:] = 0
+    assert bank.theta_physical[0, 2] > 0
+    bank.reset()
+    after = bank.diagnostics()
+    np.testing.assert_array_equal(after["theta_scaled"], np.tile(_CALIBRATED["theta_prior"], (3, 1)))
+    assert not after["valid_observations"].any()
+    assert not after["fitted_transitions"].any()
+    assert not after["ready_by_direction"].any()
+    assert not after["donor_count"].any()
+
+
+def test_bank_prediction_validates_shape_and_each_ahu_separately():
+    bank = PerAHUThermalBank(2)
+    _train_bank(bank)
+    for target in ([291], [[291, 291]]):
+        with pytest.raises(ValueError, match="shape"):
+            bank.predict_ahu_leads([288, 288], [294, 294], 291, target, 296, 1)
+    leads = bank.predict_ahu_leads([288, 288], [294, 294], 291, [300, 291], 296, 1)
+    assert not leads[0].is_ready and leads[1].is_ready
+    leads = bank.predict_ahu_leads([288, 288], [294, 294], 291, 291, 296, [np.nan, 1])
+    assert not leads[0].is_ready and leads[1].is_ready
+
+
+def test_metric_projection_satisfies_kkt_for_correlated_covariance():
+    rng = np.random.default_rng(12)
+    lo = (-.08, 0., 1e-4, -np.inf)
+    hi = (.08, np.inf, np.inf, -1e-4)
+    for _ in range(60):
+        matrix = rng.normal(size=(4, 4))
+        cov = matrix @ matrix.T + np.eye(4) * .1
+        unc = rng.normal(size=4)
+        projected = _project_theta_metric(unc, cov, lo, hi)
+        gradient = np.linalg.solve(cov, projected - unc)
+        for j in range(4):
+            assert lo[j] - 1e-12 <= projected[j] <= hi[j] + 1e-12
+            if np.isclose(projected[j], lo[j], atol=1e-12, rtol=0):
+                assert gradient[j] >= -1e-9
+            elif np.isclose(projected[j], hi[j], atol=1e-12, rtol=0):
+                assert gradient[j] <= 1e-9
+            else:
+                assert abs(gradient[j]) < 1e-9
+
+
+@pytest.mark.parametrize("forget", [1.0, .9985, 1e-300])
+def test_bank_batched_covariance_and_active_constraints_match_scalar(forget):
+    bank = PerAHUThermalBank(3, forget_lambda=forget, share_prior=False)
+    scalars = [OnlineThermalRLS(**{**_CALIBRATED, "forget_lambda": forget}) for _ in range(3)]
+    rng = np.random.default_rng(614)
+    hit = np.zeros(4, dtype=bool)
+    for _ in range(100):
+        oat = rng.choice((180., 350.), 3)
+        heat, cool = rng.random((2, 3))
+        changed = 294 - .006 * (oat - 294) - .55 * heat + .5 * cool
+        for mean, h, c, dt in [(np.full(3, 294.), heat, cool, 5.),
+                                (changed, heat * 0, cool * 0, 5.),
+                                (np.full(3, 294.), heat * 0, cool * 0, 0.)]:
+            bank.update_all(np.full(3, 280), np.full(3, 310), mean, oat, h, c, dt_min=dt)
+            for i, model in enumerate(scalars):
+                model.update(280, 310, mean[i], oat[i], h[i], c[i], dt)
+        for i, model in enumerate(scalars):
+            np.testing.assert_allclose(bank.theta_scaled[i], model._theta, atol=1e-8, rtol=1e-8)
+            np.testing.assert_allclose(bank._models[i]._cov, model._cov, atol=1e-9, rtol=1e-9)
+        spectrum = np.linalg.eigvalsh(bank.diagnostics()["covariance"])
+        assert spectrum.min() >= 1e-4 - 1e-12
+        assert spectrum.max() <= 4 + 1e-12
+        theta = bank.theta_scaled
+        hit |= [np.any(abs(theta[:, 0]) == .08), np.any(theta[:, 1] == 0),
+                np.any(theta[:, 2] == 1e-4), np.any(theta[:, 3] == -1e-4)]
+    assert hit.all()
+
+
+def test_bank_8640_steps_with_sparse_ahu_outage_idle_and_reactivation():
+    from benchmarks.benchmark_per_ahu_rls import synthetic_samples
+
+    bank = PerAHUThermalBank(3)
+    for step, sample in enumerate(synthetic_samples(3, 8640)):
+        sample[:, 2] = [293, 295, 294, 294, 0, 0]  # Permanently weak AHU.
+        if 1000 <= step < 1100:
+            sample[:3, 0] = np.nan  # Healthy peer must continue learning.
+        bank.update_all(*sample)
+        leads = bank.predict_ahu_leads(sample[0], sample[1], sample[3], 291, 296, 1.05)
+        assert all(np.isfinite(lead.lead_time_min) for lead in leads)
+        if step in (999, 1000, 1099, 1100, 3264, 8639):
+            state = bank.diagnostics()
+            assert np.isfinite(state["theta_scaled"]).all()
+            spectrum = np.linalg.eigvalsh(state["covariance"])
+            assert spectrum.min() >= 1e-4 - 1e-12 and spectrum.max() <= 4 + 1e-12
+            assert not state["ready_by_direction"][2].any()
+            if step in (1000, 1099):
+                assert not leads[0].is_ready
+    assert bank.diagnostics()["ready_by_direction"][:2].all()
+    assert bank.diagnostics()["prior_source"][2].tolist() == ["shared", "shared"]
+
+
+def test_bank_invalid_and_stale_donors_cannot_share():
+    bank = PerAHUThermalBank(2)
+    for row in _synthetic_episode(520):
+        bank.update_all([row[0], 293], [row[1], 295], [row[2], 294],
+                        [row[3], 294], [row[4], 0], [row[5], 0])
+    assert bank.diagnostics()["donor_count"][1].tolist() == [1, 1]
+    bank.update_all([np.nan, 293], [295, 295], [294, 294], 294, [0, 0], [0, 0])
+    assert not bank.diagnostics()["donor_count"].any()
+    bank.update_all([293, 293], [295, 295], [294, 294], 294, [0, 0], [0, 0], dt_min=4320)
+    assert not bank.diagnostics()["donor_count"].any()
+    assert not bank.diagnostics()["ready_by_direction"].any()
