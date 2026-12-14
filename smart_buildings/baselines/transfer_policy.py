@@ -132,6 +132,13 @@ class TransferPolicy:
             if self.use_adaptive_mpc
             else None
         )
+        if self._adaptive_mpc is not None:
+            self.use_per_ahu_rls = False
+            self._thermal_estimator = None
+            self._thermal_bank = None
+            self.use_economic_mpc = False
+            self._economic_planner = None
+            return
 
         self.comfort_temp_window = tuple(float(x) for x in building_meta_data["comfort_temp_window"])
         self.eco_temp_window = tuple(float(x) for x in building_meta_data["eco_temp_window"])
@@ -460,6 +467,7 @@ class TransferPolicy:
     def reset(self) -> None:
         if getattr(self, "_adaptive_mpc", None) is not None:
             self._adaptive_mpc.reset()
+            return
         self.ahu_pressure_norm = [-1.0] * self.n_ahu
         self.ahu_cool_integral = [0.0] * self.n_ahu
         self.ahu_t_sup: list[float | None] = [None] * self.n_ahu

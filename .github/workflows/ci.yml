@@ -1,0 +1,56 @@
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    env:
+      OMP_NUM_THREADS: "1"
+      MKL_NUM_THREADS: "1"
+      OPENBLAS_NUM_THREADS: "1"
+      MPLBACKEND: "Agg"
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Install Python 3.12
+        run: uv python install 3.12
+
+      - name: Install project and dev dependencies
+        run: |
+          uv sync --frozen --python 3.12 --extra dev
+          uv pip install -r optimization/requirements.txt
+
+      - name: Compile Python modules
+        run: |
+          uv run python -m py_compile \
+            smart_buildings/baselines/adaptive_mpc_v4.py \
+            smart_buildings/baselines/transfer_policy.py \
+            smart_buildings/baselines/g36_components.py \
+            smart_buildings/baselines/online_sysid.py \
+            smart_buildings/baselines/economic_mpc.py \
+            optimization/build_submission.py \
+            eval_parallel.py \
+            tests/test_adaptive_mpc_v4.py \
+            tests/test_supervisory_v2.py
+
+      - name: Smoke test notebook packaging
+        run: |
+          uv run python optimization/build_submission.py /tmp/submission_v4.ipynb
+          uv run python -c "import json; from pathlib import Path; nb = json.loads(Path('/tmp/submission_v4.ipynb').read_text(encoding='utf-8')); assert nb['nbformat'] == 4 and len(nb['cells']) == 7"
+
+      - name: Run full pytest suite
+        run: uv run pytest tests/ -q
