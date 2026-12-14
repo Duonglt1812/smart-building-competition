@@ -814,13 +814,14 @@ VARIANTS["v4_adaptive_mpc"] = replace(
     cooling_observer=True,
 )
 
+V1_ECONOMIC_SETTINGS = VARIANTS["economic"]
 V4_ADAPTIVE_MPC_SETTINGS = VARIANTS["v4_adaptive_mpc"]
 
 
 class ZonePolicy:
     def __init__(self, building_meta_data, action_spec, config=None):
         m = building_meta_data
-        self.cfg = config or V4_ADAPTIVE_MPC_SETTINGS
+        self.cfg = config or V1_ECONOMIC_SETTINGS
         self.lo, self.hi = map(float, m["comfort_temp_window"])
         self.open = round(12 * m["morning_start_hour"])
         self.close = round(12 * m["evening_start_hour"])

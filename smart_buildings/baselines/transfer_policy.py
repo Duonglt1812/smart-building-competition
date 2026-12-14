@@ -20,7 +20,7 @@ from smart_buildings.baselines.g36_components import (
 from smart_buildings.baselines.paper_adaptive_mpc import (
     PaperAdaptiveMPCPolicy,
     Settings as PaperMPCSettings,
-    V4_ADAPTIVE_MPC_SETTINGS,
+    V1_ECONOMIC_SETTINGS,
 )
 from smart_buildings.smart_control.simulator import building_utils
 
@@ -108,7 +108,7 @@ class TransferPolicy:
             PaperAdaptiveMPCPolicy(
                 building_meta_data,
                 action_spec,
-                config=paper_mpc_settings or V4_ADAPTIVE_MPC_SETTINGS,
+                config=paper_mpc_settings or V1_ECONOMIC_SETTINGS,
             )
             if self.use_paper_mpc
             else None

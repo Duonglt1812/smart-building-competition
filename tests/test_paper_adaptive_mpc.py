@@ -10,6 +10,7 @@ import pytest
 from smart_buildings.baselines.paper_adaptive_mpc import (
     PaperAdaptiveMPCPolicy,
     Settings,
+    V1_ECONOMIC_SETTINGS,
     V4_ADAPTIVE_MPC_SETTINGS,
 )
 from smart_buildings.baselines.transfer_policy import TransferPolicy
@@ -25,6 +26,19 @@ def _load_build_submission():
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+def test_v1_economic_settings_flags() -> None:
+    cfg = V1_ECONOMIC_SETTINGS
+    assert cfg == Settings()
+    assert cfg.schedule_edges is True
+    assert cfg.dense_supply is True
+    assert cfg.coupled is True
+    assert cfg.adaptive_margin is True
+    assert cfg.economic_dispatch is True
+    assert cfg.exact_physics is False
+    assert cfg.sequence_mpc is False
+    assert cfg.room_setback == 0.0
 
 
 def test_v4_settings_flags_and_invariants() -> None:
@@ -47,7 +61,7 @@ def test_v4_settings_flags_and_invariants() -> None:
         Settings(inverse_start=True)
 
 
-def test_transfer_policy_uses_v4_by_default_and_handles_nan_sensors() -> None:
+def test_transfer_policy_uses_v1_economic_by_default_and_handles_nan_sensors() -> None:
     folder = PROJECT_ROOT / "smart_buildings" / "training_scenarios" / "building_train_1" / "atlanta_2"
     env = load_hybrid_environment(folder / "config.gin")
     try:
@@ -58,7 +72,7 @@ def test_transfer_policy_uses_v4_by_default_and_handles_nan_sensors() -> None:
         policy = TransferPolicy(meta, spec)
         assert policy.use_paper_mpc is True
         assert isinstance(policy._paper_mpc, PaperAdaptiveMPCPolicy)
-        assert policy._paper_mpc.cfg == V4_ADAPTIVE_MPC_SETTINGS
+        assert policy._paper_mpc.cfg == V1_ECONOMIC_SETTINGS
 
         obs, _ = env.reset()
         for _ in range(12):
