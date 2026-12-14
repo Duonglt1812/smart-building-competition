@@ -11,9 +11,10 @@ Bảng dưới đây liệt kê các tệp được thêm mới hoặc chỉnh s
 | `smart_buildings/baselines/adaptive_mpc_v4.py` | Định nghĩa `Settings`, `VARIANTS`, các hàm Numba, `arrival_limits`, `DepartureObserver` và `ZonePolicy` được gán bí danh `AdaptiveMPCV4Policy` |
 | `smart_buildings/baselines/transfer_policy.py` | Điều hướng `TransferPolicy` sang `AdaptiveMPCV4Policy` theo mặc định và chuyển về Guideline 36 khi nhận tham số cũ |
 | `optimization/build_submission.py` | Đóng gói năm mô-đun điều khiển thành notebook Kaggle định dạng nbformat 4 |
-| `tests/test_adaptive_mpc_v4.py` | Kiểm thử bất biến cấu hình, cảm biến lỗi `NaN`/`Inf`, `reset()`, chuyển mạch Guideline 36, biến thể `v3_air_mpc` và cấu trúc notebook |
+| `tests/test_adaptive_mpc_v4.py` | Kiểm thử bất biến cấu hình, cảm biến lỗi `NaN`/`Inf`, `reset()`, chuyển mạch Guideline 36, bỏ qua khởi tạo cũ, biến thể `v3_air_mpc` và cấu trúc notebook |
 | `tests/test_supervisory_v2.py` | Giữ mặc định `use_adaptive_mpc=False` cho hàm bọc cục bộ và tách ngưỡng độ trễ giữa nhánh `use_rls=False` với nhánh `use_rls=True` |
-| `docs/ADAPTIVE_MPC_V4.md` | Đặc tả kỹ thuật của nhánh `feat/v4-adaptive-mpc` |
+| `.github/workflows/ci.yml` | Chạy kiểm tra biên dịch cú pháp, đóng gói notebook và `pytest tests/ -q` trên mỗi lần push hoặc pull request vào `main` |
+| `docs/ADAPTIVE_MPC_V4.md` | Đặc tả kỹ thuật của `AdaptiveMPCV4Policy` trên `main` |
 
 ## Mô hình toán học và thông số vật lý
 
@@ -27,6 +28,22 @@ Các hằng số vật lý, giá năng lượng, phát thải và chân trời d
 - Hệ số chi phí và phát thải khí đốt lần lượt là `GAS_PRICE_J = 7.7 / (293.07107 * 3.6e6)` USD trên J và `GAS_CARBON_J = 53.12 / (293.07107 * 3.6e6)` kg CO2 trên J.
 - Diện tích mỗi ô lưới mặt bằng là `0.04` m2, nhiệt dung riêng phòng khởi tạo là `23` W trên K trên m2 và tải nhiệt cảm biến mỗi người là `70` W.
 - Chân trời dự báo gồm `2` bước cho độ nhạy tuyến tính trong `interval`, `3` chặng dài `1`, `2`, `3` bước với hệ số chiết khấu `0.93` trong `choose_sequence`, `4` bước trong `economic_terminals`, `60` bước trong `vent_horizon`, tối đa `48` bước trong `opening_cooling` và tối đa `192` bước trong `max_heat_lead`.
+
+Bảng sau phân biệt các hằng số lấy từ vật lý của simulator với các tham số được hiệu chỉnh cho bộ điều khiển.
+
+| Ký hiệu trong mã nguồn | Giá trị | Nguồn gốc |
+|---|---|---|
+| `AIR` | `1207.2` J trên m3 K | Hằng số nhiệt dung riêng thể tích không khí của simulator |
+| `WATER` | `125.4` W trên K trên căn bar | Hệ số truyền nhiệt cuộn sưởi nước nóng của simulator |
+| `DISCHARGE_MAX` | `308.15` K | Giới hạn nhiệt độ gió thổi tối đa của hộp VAV trong simulator |
+| `GAS_PRICE_J`, `GAS_CARBON_J` | `7.7 / (293.07107 * 3.6e6)`, `53.12 / (293.07107 * 3.6e6)` | Biểu giá khí đốt và hệ số phát thải của simulator |
+| `70` W | `70.0` W mỗi người | Tải nhiệt cảm biến chuẩn của một người trong bộ quan sát `DepartureObserver` |
+| `23` W trên K trên m2 | `23.0` | Tiên nghiệm nhiệt dung riêng theo diện tích phòng trong `DepartureObserver` và `arrival_limits` |
+| `12.06` | `12.06` | Trọng số suy giảm nhiệt lưu trữ ban đầu khi nhận dạng người đến |
+| `tau_bias` | `7.28` | Hằng số thời gian lọc sai số lệch trong `ZonePolicy.estimate` |
+| `capacity_fraction` | `0.752` | Tỷ lệ công suất dùng khi kiểm tra khởi động sớm trong `ZonePolicy.interval` |
+| `0.9995` | `0.9995` | Hệ số quên của bộ lọc RLS sáu tham số |
+| `0.93` | `0.93` | Hệ số chiết khấu theo chặng trong hàm tối ưu chuỗi `choose_sequence` |
 
 ## Cấu hình Settings và các biến thể VARIANTS
 
@@ -60,7 +77,9 @@ Từ điển `VARIANTS` định nghĩa 12 cấu hình kế thừa tuần tự, b
 
 ## Giao diện TransferPolicy và đóng gói notebook
 
-Hàm tạo `TransferPolicy.__init__` nhận tham số `use_adaptive_mpc: bool | None = None`. Khi `use_adaptive_mpc` là `None`, `TransferPolicy` chọn `AdaptiveMPCV4Policy` nếu `adaptive_mpc_settings` khác `None` hoặc không có tham số cũ nào được truyền vào. Chín tham số kích hoạt nhánh Guideline 36 cũ gồm `config`, `thermal_estimator`, `use_v23_bleed`, `use_per_ahu_rls`, `thermal_bank`, `use_economic_mpc`, `economic_planner`, `use_rls=False` và `share_prior=False`. Khi truyền giá trị `bool` tường minh cho `use_adaptive_mpc`, `TransferPolicy` giữ nguyên lựa chọn đó. Phương thức `TransferPolicy.reset()` gọi `self._adaptive_mpc.reset()` trước khi đặt lại trạng thái nội bộ khi `self._adaptive_mpc` khác `None`.
+Hàm tạo `TransferPolicy.__init__` nhận tham số `use_adaptive_mpc: bool | None = None`. Khi `use_adaptive_mpc` là `None`, `TransferPolicy` chọn `AdaptiveMPCV4Policy` nếu `adaptive_mpc_settings` khác `None` hoặc không có tham số cũ nào được truyền vào. Chín tham số kích hoạt nhánh Guideline 36 cũ gồm `config`, `thermal_estimator`, `use_v23_bleed`, `use_per_ahu_rls`, `thermal_bank`, `use_economic_mpc`, `economic_planner`, `use_rls=False` và `share_prior=False`. Khi truyền giá trị `bool` tường minh cho `use_adaptive_mpc`, `TransferPolicy` giữ nguyên lựa chọn đó.
+
+Khi `self._adaptive_mpc` được kích hoạt, `TransferPolicy.__init__` đặt `use_per_ahu_rls` và `use_economic_mpc` về `False`, đặt `_thermal_estimator`, `_thermal_bank` và `_economic_planner` về `None`, rồi kết thúc sớm để không khởi tạo các cấu trúc AHU và zone không dùng tới của hệ Guideline 36 cũ. Phương thức `TransferPolicy.reset()` gọi `self._adaptive_mpc.reset()` và kết thúc ngay khi `self._adaptive_mpc` khác `None`.
 
 Kịch bản `optimization/build_submission.py` đọc năm tệp nguồn theo thứ tự cố định `g36_components`, `online_sysid`, `economic_mpc`, `adaptive_mpc_v4`, `transfer_policy` và ghi vào notebook đích ở thư mục `adaptive_mpc_v4_policy` của môi trường chạy Kaggle. Lệnh đóng gói chuẩn từ thư mục gốc của kho mã nguồn như sau.
 
@@ -85,4 +104,4 @@ Toàn bộ các kiểm tra dưới đây được chạy trên nhánh `feat/v4-a
 - Biên dịch cú pháp bằng `.venv\Scripts\python.exe -m py_compile` thoát với mã `0` trên `adaptive_mpc_v4.py`, `transfer_policy.py`, `build_submission.py`, `test_adaptive_mpc_v4.py` và `test_supervisory_v2.py`.
 - Đối chiếu mã băm SHA-256 chuỗi hành động 96 bước trên `building_train_1/atlanta_2` và `building_train_1/fairbanks_1` trước và sau khi tái cấu trúc đều cho kết quả `d940d0a1161ee9b5c4743ebd8901be0855c793b2b3ca2f33ea22a1a92a457aeb`.
 - Chạy thử `optimization/build_submission.py` tạo tệp JSON hợp lệ chuẩn `nbformat: 4` gồm `7` cell.
-- Toàn bộ bộ kiểm thử `pytest tests/ -q` với `OMP_NUM_THREADS=1`, `MKL_NUM_THREADS=1`, `OPENBLAS_NUM_THREADS=1` đạt `178 passed, 0 failed`, `15 warnings` trong `360.51s`.
+- Toàn bộ bộ kiểm thử `pytest tests/ -q` với `OMP_NUM_THREADS=1`, `MKL_NUM_THREADS=1`, `OPENBLAS_NUM_THREADS=1` đạt `179 passed, 0 failed`.

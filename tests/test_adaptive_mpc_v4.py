@@ -156,6 +156,28 @@ def test_transfer_policy_legacy_fallback_toggle_and_config_override() -> None:
         env.close()
 
 
+def test_transfer_policy_v4_skips_legacy_stack_init() -> None:
+    folder = PROJECT_ROOT / "smart_buildings" / "training_scenarios" / "building_train_1" / "atlanta_2"
+    env = load_hybrid_environment(folder / "config.gin")
+    try:
+        spec = env.action_spec()
+        meta = create_building_meta_data(env, folder)
+
+        v4_policy = TransferPolicy(meta, spec)
+        assert v4_policy.name == "transfer"
+        assert not hasattr(v4_policy, "ahu_controllers")
+        assert v4_policy._thermal_estimator is None
+        assert v4_policy._thermal_bank is None
+        assert v4_policy._economic_planner is None
+        v4_policy.reset()
+
+        legacy_policy = TransferPolicy(meta, spec, use_adaptive_mpc=False)
+        assert hasattr(legacy_policy, "ahu_controllers")
+        assert len(legacy_policy.ahu_controllers) >= 1
+    finally:
+        env.close()
+
+
 def test_custom_adaptive_mpc_variant_v3_executes_cleanly() -> None:
     folder = PROJECT_ROOT / "smart_buildings" / "training_scenarios" / "building_train_1" / "atlanta_2"
     env = load_hybrid_environment(folder / "config.gin")
