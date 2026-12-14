@@ -1,14 +1,18 @@
-"""Per-zone adaptive HVAC control v4 (occupancy observer & inverse load balancing)."""
+"""Per-zone adaptive HVAC controller v4 with occupancy observer and inverse load balancing."""
+from __future__ import annotations
+
 import math
 from dataclasses import dataclass, replace
+from typing import Any
 
 import numpy as np
 from numba import njit
 from scipy import ndimage
 
 
-
-# Giá điện và hệ số phát thải theo giờ
+# ---------------------------------------------------------------------------
+# Tariff and carbon schedules
+# ---------------------------------------------------------------------------
 WEEKDAY_PRICE = np.array([
     16., 16., 16., 16., 16., 16.,
     18., 18., 18., 18., 18., 18.,
@@ -26,8 +30,12 @@ GAS_PRICE_J = 7.7 / (293.07107 * 3.6e6)
 GAS_CARBON_J = 53.12 / (293.07107 * 3.6e6)
 
 
+# ---------------------------------------------------------------------------
+# Configuration and ablation variants
+# ---------------------------------------------------------------------------
 @dataclass(frozen=True)
 class Settings:
+    """Configuration flags and physical tuning parameters for AdaptiveMPCV4Policy."""
     heat_margin: float = 0.283
     cool_margin: float = 0.260
     recovery_qp: bool = False
@@ -87,7 +95,8 @@ class Settings:
             raise ValueError("Economic dispatch requires the coupled horizon forecast")
 
 
-# Nhiệt độ tính bằng K, công suất cấp cho phòng tính bằng kW.
+# Physical air and water heat-capacity constants in SI/kW units.
+# Temperatures are in K, and zone thermal power is in kW.
 AIR = 1.2 * 1006.
 WATER = 1000. * 4180. * 0.108 / 3600.
 WATER_MAX = WATER * math.sqrt(20.)
@@ -152,9 +161,12 @@ VARIANTS["v4_adaptive_mpc"] = replace(
 V4_ADAPTIVE_MPC_SETTINGS = VARIANTS["v4_adaptive_mpc"]
 
 
+# ---------------------------------------------------------------------------
+# Numba physics and optimization kernels
+# ---------------------------------------------------------------------------
 @njit
 def forecast(theta, air, slab, outdoor, schedule, steps, heat, delay):
-    """Dự báo nhiệt độ các phòng khi nhiệt độ ngoài trời giữ nguyên."""
+    """Forecast zone air temperatures over fixed outdoor temperature and heat inputs."""
     air = air.copy()
     slab = slab.copy()
     for t in range(steps):
@@ -162,49 +174,49 @@ def forecast(theta, air, slab, outdoor, schedule, steps, heat, delay):
         for z in range(len(air)):
             a, b, c, d, e, f = theta[z]
             x = air[z]
-            air[z] = x + a*(outdoor-x) + c*(slab[z]-x) + d*(mean-x) + e*schedule + f
+            air[z] = x + a * (outdoor - x) + c * (slab[z] - x) + d * (mean - x) + e * schedule + f
             if t >= delay:
-                air[z] += b*heat[z]
-            slab[z] += (air[z] - slab[z])/24.
+                air[z] += b * heat[z]
+            slab[z] += (air[z] - slab[z]) / 24.
     return air
 
 
 @njit
 def plant_choice_orig(x, full, lower, upper, outside, water, setpoints, cold_bleed, band_lo):
-    """Tìm nhiệt độ và áp suất gió cấp cho một cụm phòng."""
+    """Select supply-air temperature, static pressure, and recirculation fraction for one AHU."""
     ret = np.mean(x)
     best = np.inf
     best_values = np.zeros((4, len(x)))
     best_plant = (305., 200., 0.7)
     for sat in setpoints:
         recirc = 0.7
-        if outside < ret-1. and np.min(upper) < 0.:
-            recirc = min(0.7, max(0., (sat-outside)/(ret-outside)))
-        mix = recirc*ret + (1.-recirc)*outside
+        if outside < ret - 1. and np.min(upper) < 0.:
+            recirc = min(0.7, max(0., (sat - outside) / (ret - outside)))
+        mix = recirc * ret + (1. - recirc) * outside
         supply = min(sat, mix)
-        kink = WATER_MAX * max(0., water-supply)/max(DISCHARGE_MAX-supply, 0.5)
+        kink = WATER_MAX * max(0., water - supply) / max(DISCHARGE_MAX - supply, 0.5)
         want = np.zeros(len(x))
         for z in range(len(x)):
-            if upper[z] < 0 and x[z] > supply+0.2:
-                want[z] = min(full[z], -1000.*upper[z]/(x[z]-supply))
+            if upper[z] < 0 and x[z] > supply + 0.2:
+                want[z] = min(full[z], -1000. * upper[z] / (x[z] - supply))
             elif lower[z] > 0:
-                want[z] = min(full[z], 1000.*lower[z]/max(DISCHARGE_MAX-x[z], 0.5), kink)
-        pressure = max(200., min(2000., 2000.*np.max(want/full)**2))
-        available = full*np.sqrt(pressure/2000.)
-        damper = np.minimum(1., np.maximum(0.1, want/available))
-        flow = available*damper
-        requested = np.minimum(DISCHARGE_MAX, x + 1000.*lower/flow)
+                want[z] = min(full[z], 1000. * lower[z] / max(DISCHARGE_MAX - x[z], 0.5), kink)
+        pressure = max(200., min(2000., 2000. * np.max(want / full) ** 2))
+        available = full * np.sqrt(pressure / 2000.)
+        damper = np.minimum(1., np.maximum(0.1, want / available))
+        flow = available * damper
+        requested = np.minimum(DISCHARGE_MAX, x + 1000. * lower / flow)
         if cold_bleed:
             for z in range(len(x)):
                 if damper[z] <= 0.100001:
                     requested[z] = max(requested[z], band_lo + 0.5)
-        water_flow = np.minimum(WATER_MAX, flow*np.clip((requested-supply)/max(0.01, water-supply), 0., 1.))
-        discharge = supply + np.minimum(1., water_flow/flow)*(water-supply)
-        reheat = np.maximum(0., flow*(discharge-supply))
-        delivered = flow*(discharge-x)/1000.
-        volume = np.sum(flow)/AIR
-        cost = 2.*volume*(pressure*(2.-recirc)/0.9 + AIR*max(0.,mix-supply)/3.5)
-        cost += np.sum(reheat) + 1e6*np.sum(np.maximum(0.,delivered-upper))
+        water_flow = np.minimum(WATER_MAX, flow * np.clip((requested - supply) / max(0.01, water - supply), 0., 1.))
+        discharge = supply + np.minimum(1., water_flow / flow) * (water - supply)
+        reheat = np.maximum(0., flow * (discharge - supply))
+        delivered = flow * (discharge - x) / 1000.
+        volume = np.sum(flow) / AIR
+        cost = 2. * volume * (pressure * (2. - recirc) / 0.9 + AIR * max(0., mix - supply) / 3.5)
+        cost += np.sum(reheat) + 1e6 * np.sum(np.maximum(0., delivered - upper))
         if cost < best:
             best = cost
             best_plant = (sat, pressure, recirc)
@@ -218,7 +230,7 @@ def plant_choice_orig(x, full, lower, upper, outside, water, setpoints, cold_ble
 @njit
 def plant_choice_v2(x, full, lower, upper, outside, water, setpoints, cold_bleed, band_lo,
                     c_e, c_g, p_cap, is_ext):
-    """Tính thêm điện bơm và giới hạn áp suất của quạt."""
+    """Select AHU setpoints while accounting for pump power and fan static pressure cap."""
     ret_mean = np.mean(x)
     best = np.inf
     best_values = np.zeros((4, len(x)))
@@ -235,7 +247,7 @@ def plant_choice_v2(x, full, lower, upper, outside, water, setpoints, cold_bleed
         for ri in range(n_rec):
             recirc = recirc_list[ri]
             ret = ret_mean
-            # Tính lại nhiệt độ gió hồi theo lưu lượng thực tế của từng phòng.
+            # Recompute flow-weighted return temperature after solving terminal dampers.
             for _ in range(2):
                 mix = recirc * ret + (1. - recirc) * outside
                 supply = min(sat, mix)
@@ -288,7 +300,7 @@ def plant_choice_v2(x, full, lower, upper, outside, water, setpoints, cold_bleed
 @njit
 def choose_sequence(x, slab, theta, bias, outdoor, building_mean, building_rooms,
                     scheduled, lo, hi, flow, outlet, energy, comfort_weight):
-    """Dùng lại dự báo cho các phương án có cùng lệnh đầu."""
+    """Select the first action in a 3-stage receding-horizon sequence using branch and bound."""
     n_actions, n_rooms = flow.shape
 
     def advance(room, mass, action, steps, cost, weight, bound):
@@ -306,7 +318,7 @@ def choose_sequence(x, slab, theta, bias, outdoor, building_mean, building_rooms
                             + d * (mean - current) + e * scheduled + f + bias[z])
                 mass[z] += (room[z] - mass[z]) / 24.
                 gap = max(0., lo[z] - room[z], room[z] - hi[z])
-                discomfort += gap / 5. if gap <= 5. else 1. + ((gap - 5.) / 5.)**2
+                discomfort += gap / 5. if gap <= 5. else 1. + ((gap - 5.) / 5.) ** 2
             cost += weight * (energy[action] + comfort_weight * discomfort)
             weight *= .93
             if cost >= bound:
@@ -315,7 +327,7 @@ def choose_sequence(x, slab, theta, bias, outdoor, building_mean, building_rooms
 
     best_cost = np.inf
     best_first = 0
-    # Mỗi đoạn cần một bản riêng để thử lệnh tiếp theo.
+    # Copy stage states separately before exploring downstream action branches.
     air1, mass1 = np.empty_like(x), np.empty_like(slab)
     air2, mass2 = np.empty_like(x), np.empty_like(slab)
     air3, mass3 = np.empty_like(x), np.empty_like(slab)
@@ -343,7 +355,7 @@ def choose_sequence(x, slab, theta, bias, outdoor, building_mean, building_rooms
 @njit
 def allocate_rooms(x, full, baseline, gain, lo, hi, supply, mixed, water,
                    pressure, recirc, c_e, c_g, w_comfort):
-    """Tính lượng gió và nước nóng cần cho từng phòng."""
+    """Allocate per-zone damper airflow and reheat water flow for fixed AHU settings."""
     h, rooms = baseline.shape
     values = np.zeros((4, rooms))
     total_cost = 0.
@@ -358,118 +370,118 @@ def allocate_rooms(x, full, baseline, gain, lo, hi, supply, mixed, water,
         passive = supply - x[z]
         hot = discharge_limit - x[z]
         best = np.inf
-        # Thử mức nhiệt vừa đủ chạm từng biên và hai mức gia nhiệt nhỏ nhất, lớn nhất.
-        for k in range(2*h + 3):
-            if k < 2*h:
+        # Evaluate boundary-hitting thermal powers plus passive airflow extremes.
+        for k in range(2 * h + 3):
+            if k < 2 * h:
                 step = k // 2
                 bound = lo[z] if k % 2 == 0 else hi[z]
-                q = 1000. * (bound - baseline[step,z]) / gain[step,z]
-            elif k == 2*h:
+                q = 1000. * (bound - baseline[step, z]) / gain[step, z]
+            elif k == 2 * h:
                 q = 0.
-            elif k == 2*h+1:
-                q = floor*passive
+            elif k == 2 * h + 1:
+                q = floor * passive
             else:
-                q = cap*passive
+                q = cap * passive
             first_flow = -1.
             for source in range(2):
                 slope = hot if source == 0 else passive
                 flow = floor
-                if abs(slope) > .01 and q/slope > floor:
-                    flow = min(cap, q/slope)
+                if abs(slope) > .01 and q / slope > floor:
+                    flow = min(cap, q / slope)
                 if source == 0 and passive < 0. and discharge_limit > supply:
-                    kink = WATER_MAX*lift/(discharge_limit-supply)
-                    flow = max(floor,min(flow,kink))
-                # Bỏ qua các phương án trùng nhau sau khi giới hạn độ mở van.
+                    kink = WATER_MAX * lift / (discharge_limit - supply)
+                    flow = max(floor, min(flow, kink))
+                # Skip duplicate candidate airflows produced by damper saturation.
                 if flow == first_flow:
                     continue
                 first_flow = flow
-                coil = max(0., min(q-flow*passive, WATER_MAX*lift, flow*(discharge_limit-supply)))
-                power = (flow*passive + coil) / 1000.
-                cost = air_price*flow + c_g*coil
+                coil = max(0., min(q - flow * passive, WATER_MAX * lift, flow * (discharge_limit - supply)))
+                power = (flow * passive + coil) / 1000.
+                cost = air_price * flow + c_g * coil
                 if cost >= best:
                     continue
                 for t in range(h):
-                    y = baseline[t,z] + gain[t,z]*power
-                    gap = max(0., lo[z]-y, y-hi[z])
-                    cost += w_comfort/h * (gap/5. if gap<=5. else 1.+((gap-5.)/5.)**2)
+                    y = baseline[t, z] + gain[t, z] * power
+                    gap = max(0., lo[z] - y, y - hi[z])
+                    cost += w_comfort / h * (gap / 5. if gap <= 5. else 1. + ((gap - 5.) / 5.) ** 2)
                     if cost >= best:
                         break
                 if cost < best:
                     best = cost
-                    values[0,z] = flow / cap
-                    values[1,z] = coil / max(.001,lift)
-                    values[2,z] = flow
-                    values[3,z] = supply + coil/flow
+                    values[0, z] = flow / cap
+                    values[1, z] = coil / max(.001, lift)
+                    values[2, z] = flow
+                    values[3, z] = supply + coil / flow
         total_cost += best
-        max_head = max(max_head,(values[1,z]/WATER)**2)
-        sum_wf += values[1,z]
-    total_cost += c_e * sum_wf/4.18e6 * min(20.,max(.02,max_head))*1.e5/.98
+        max_head = max(max_head, (values[1, z] / WATER) ** 2)
+        sum_wf += values[1, z]
+    total_cost += c_e * sum_wf / 4.18e6 * min(20., max(.02, max_head)) * 1.e5 / .98
     return total_cost, values
 
 
 @njit
 def economic_terminals(x, slab, theta, bias, outdoor, mean, full, lo, hi, water,
                        planned_pressure, planned_sat, planned_recirc, c_e, c_g, w_comfort):
-    """Chọn thông số chung của cụm sau khi chia gió cho từng phòng."""
-    rooms=len(x)
-    h=4
-    free=np.empty((h,rooms))
-    gain=np.empty((h,rooms))
+    """Jointly optimize AHU supply settings and terminal allocations over a 4-step rollout."""
+    rooms = len(x)
+    h = 4
+    free = np.empty((h, rooms))
+    gain = np.empty((h, rooms))
     for z in range(rooms):
-        base=x[z]
-        mass=slab[z]
-        response=0.
-        mass_response=0.
-        a,b,c,d,e,f=theta[z]
+        base = x[z]
+        mass = slab[z]
+        response = 0.
+        mass_response = 0.
+        a, b, c, d, e, f = theta[z]
         for t in range(h):
-            base += a*(outdoor-base)+c*(mass-base)+d*(mean-base)+e+f+bias[z]
-            response += b-(a+c+d)*response+c*mass_response
-            mass += (base-mass)/24.
-            mass_response += (response-mass_response)/24.
-            free[t,z],gain[t,z]=base,max(.0001,response)
-    ret_mean=np.mean(x)
+            base += a * (outdoor - base) + c * (mass - base) + d * (mean - base) + e + f + bias[z]
+            response += b - (a + c + d) * response + c * mass_response
+            mass += (base - mass) / 24.
+            mass_response += (response - mass_response) / 24.
+            free[t, z], gain[t, z] = base, max(.0001, response)
+    ret_mean = np.mean(x)
     max_return = np.max(x)
-    best=np.inf
-    choice=(planned_sat,planned_pressure,planned_recirc)
-    best_values=np.zeros((4,rooms))
-    pressures=(200., max(200.,planned_pressure*.5), planned_pressure)
+    best = np.inf
+    choice = (planned_sat, planned_pressure, planned_recirc)
+    best_values = np.zeros((4, rooms))
+    pressures = (200., max(200., planned_pressure * .5), planned_pressure)
     for pi in range(3):
-        pressure=pressures[pi]
-        if pi>0 and pressure==pressures[pi-1]:
+        pressure = pressures[pi]
+        if pi > 0 and pressure == pressures[pi - 1]:
             continue
-        for si,sat in enumerate((planned_sat,305.,285.)):
-            if si and sat==planned_sat:
+        for si, sat in enumerate((planned_sat, 305., 285.)):
+            if si and sat == planned_sat:
                 continue
-            for ri,recirc in enumerate((planned_recirc,.7)):
-                if ri and recirc==planned_recirc:
+            for ri, recirc in enumerate((planned_recirc, .7)):
+                if ri and recirc == planned_recirc:
                     continue
-                # Nếu cả hai mức đặt đều cao hơn nhiệt độ gió trộn thì chỉ cần thử một mức.
-                max_mix = recirc*max_return + (1.-recirc)*outdoor
+                # Skip higher supply temperature candidates when the mixed air is already cooler.
+                max_mix = recirc * max_return + (1. - recirc) * outdoor
                 if si and max_mix + 1.e-8 < min(sat, planned_sat):
                     continue
-                mixed=recirc*ret_mean+(1.-recirc)*outdoor
-                _,v=allocate_rooms(x,full,free,gain,lo,hi,min(sat,mixed),mixed,water,
-                                   pressure,recirc,c_e,c_g,w_comfort)
-                mixed=recirc*np.dot(v[2],x)/v[2].sum()+(1.-recirc)*outdoor
-                cost,v=allocate_rooms(x,full,free,gain,lo,hi,min(sat,mixed),mixed,water,
-                                      pressure,recirc,c_e,c_g,w_comfort)
-                if cost<best:
-                    best=cost
-                    choice=(sat,pressure,recirc)
-                    best_values=v
-    # Tính lại nhiệt cấp theo lưu lượng vừa chọn.
-    sat,pressure,recirc=choice
-    supply=min(sat,recirc*np.dot(best_values[2],x)/best_values[2].sum()+(1.-recirc)*outdoor)
+                mixed = recirc * ret_mean + (1. - recirc) * outdoor
+                _, v = allocate_rooms(x, full, free, gain, lo, hi, min(sat, mixed), mixed, water,
+                                      pressure, recirc, c_e, c_g, w_comfort)
+                mixed = recirc * np.dot(v[2], x) / v[2].sum() + (1. - recirc) * outdoor
+                cost, v = allocate_rooms(x, full, free, gain, lo, hi, min(sat, mixed), mixed, water,
+                                         pressure, recirc, c_e, c_g, w_comfort)
+                if cost < best:
+                    best = cost
+                    choice = (sat, pressure, recirc)
+                    best_values = v
+    # Recompute discharge air temperature using final selected zone airflows.
+    sat, pressure, recirc = choice
+    supply = min(sat, recirc * np.dot(best_values[2], x) / best_values[2].sum() + (1. - recirc) * outdoor)
     for z in range(rooms):
-        ratio=min(1.,best_values[1,z]/best_values[2,z])
-        reheat=max(0.,min(DISCHARGE_MAX-supply,ratio*(water-supply)))
-        best_values[3,z]=supply+reheat
-    return choice,best_values
+        ratio = min(1., best_values[1, z] / best_values[2, z])
+        reheat = max(0., min(DISCHARGE_MAX - supply, ratio * (water - supply)))
+        best_values[3, z] = supply + reheat
+    return choice, best_values
 
 
 @njit
 def chilled_air_reset(air, full, state, free, gain, lower, upper, outside, sat, pressure):
-    """Thử lại nhiệt độ và áp suất gió cấp khi cụm chỉ làm mát."""
+    """Optimize supply-air temperature and static pressure during pure mechanical cooling."""
     best = np.inf
     setting = sat
     best_pressure = pressure
@@ -487,7 +499,7 @@ def chilled_air_reset(air, full, state, free, gain, lower, upper, outside, sat, 
                 ratio = max(ratio, candidate[j] / full[j])
         if ratio > 1.000001:
             continue
-        p = 2000. * ratio**2
+        p = 2000. * ratio ** 2
         volume, current, returned, discomfort = 0., 0., 0., 0.
         for j in range(len(air)):
             f = air[j] if k < 0 else max(candidate[j], .1 * full[j] * ratio)
@@ -497,7 +509,7 @@ def chilled_air_reset(air, full, state, free, gain, lower, upper, outside, sat, 
             current += f * state[j]
             returned += f * predicted
             discomfort += max(0., predicted - upper[j], lower[j] - predicted)
-        # Gió ngoài đủ mát được xét riêng ở phần thông gió.
+        # Free cooling cases are handled separately in ventilation_value.
         if .7 * current / volume + .3 * outside < trial or discomfort > 1.e-5:
             continue
         fan = volume / AIR * p * 1.3 / .9
@@ -510,16 +522,16 @@ def chilled_air_reset(air, full, state, free, gain, lower, upper, outside, sat, 
 
 @njit
 def opening_cooling(x, slab, theta, bias, outside, upper, capacity, steps):
-    """Tính công suất làm mát ở bước đầu để phòng kịp mát lúc mở cửa."""
+    """Compute first-step pre-cooling power so zones meet the upper band at occupancy start."""
     air = x.copy()
     mass = slab.copy()
     for t in range(steps):
         mean = air.mean()
         for z in range(len(x)):
             a, _, c, d, _, f = theta[z]
-            air[z] += a*(outside-air[z]) + c*(mass[z]-air[z]) + d*(mean-air[z]) + f
-            air[z] += bias[z] * .85**t
-            mass[z] += (air[z]-mass[z])/24.
+            air[z] += a * (outside - air[z]) + c * (mass[z] - air[z]) + d * (mean - air[z]) + f
+            air[z] += bias[z] * .85 ** t
+            mass[z] += (air[z] - mass[z]) / 24.
 
     upper_power = np.full(len(x), np.inf)
     weights = np.empty(steps)
@@ -529,31 +541,31 @@ def opening_cooling(x, slab, theta, bias, outside, upper, capacity, steps):
         if demand <= 0. or available < .0001:
             continue
 
-        # weights[t] cho biết 1 kW làm mát ở bước t giúp giảm bao nhiêu K lúc mở cửa.
+        # Adjoint weights[t] measure Kelvin reduction at occupancy start per kW cooled at step t.
         a, b, c, d, _, _ = theta[z]
         air_adjoint, mass_adjoint = 1., 0.
-        for t in range(steps-1, -1, -1):
+        for t in range(steps - 1, -1, -1):
             joint = air_adjoint + mass_adjoint / 24.
             weights[t] = max(1.e-8, b * joint)
-            air_adjoint, mass_adjoint = joint*(1.-a-c-d), joint*c + mass_adjoint*(23./24.)
+            air_adjoint, mass_adjoint = joint * (1. - a - c - d), joint * c + mass_adjoint * (23. / 24.)
 
-        # Dùng chia đôi để tìm mức làm mát vừa đủ, có tính phạt khi tải cao.
+        # Bisection solves for marginal cooling cost under quadratic peak demand weighting.
         peak_price = 1.25
-        if demand >= available*weights.sum():
+        if demand >= available * weights.sum():
             first = available
         else:
-            low, high = 0., (1.+peak_price)/weights.min()
+            low, high = 0., (1. + peak_price) / weights.min()
             for _ in range(22):
-                price = .5*(low+high)
+                price = .5 * (low + high)
                 delivered = 0.
                 for t in range(steps):
-                    fraction = min(1., max(0., (price*weights[t]-1.)/peak_price))
-                    delivered += weights[t]*available*fraction
+                    fraction = min(1., max(0., (price * weights[t] - 1.) / peak_price))
+                    delivered += weights[t] * available * fraction
                 if delivered < demand:
                     low = price
                 else:
                     high = price
-            first = available * min(1., max(0., (high*weights[0]-1.)/peak_price))
+            first = available * min(1., max(0., (high * weights[0] - 1.) / peak_price))
         if first > .01:
             upper_power[z] = -first
     return upper_power
@@ -561,7 +573,7 @@ def opening_cooling(x, slab, theta, bias, outside, upper, capacity, steps):
 
 @njit
 def ventilation_value(x, mass, theta, bias, full, mean, weather, occupied, lo, hi, c_e, c_g):
-    """So sánh chi phí khi lấy gió ngoài trong 15 phút với khi tắt quạt."""
+    """Compare net operating cost of 15-minute outdoor night flush against keeping fans off."""
     dampers = np.zeros(len(x))
     total = 0.
     for z in range(len(x)):
@@ -569,37 +581,40 @@ def ventilation_value(x, mass, theta, bias, full, mean, weather, occupied, lo, h
         costs = np.zeros(3)
         for j in range(3):
             air, slab = x[z], mass[z]
-            fraction = 0. if j==0 else (.1 if j==1 else 1.)
+            fraction = 0. if j == 0 else (.1 if j == 1 else 1.)
             flow = full[z] * math.sqrt(.1) * fraction
             for t in range(len(weather)):
                 outdoor = weather[t]
-                y = air + a*(outdoor-air) + c*(slab-air) + d*(mean-air) + e*occupied[t] + f
-                if t<12:
-                    y += bias[z] * .85**t
-                if t<3:
-                    y += b * flow*(outdoor-air)/1000.
-                    costs[j] += c_e*flow/AIR*200.*2./.9
+                y = air + a * (outdoor - air) + c * (slab - air) + d * (mean - air) + e * occupied[t] + f
+                if t < 12:
+                    y += bias[z] * .85 ** t
+                if t < 3:
+                    y += b * flow * (outdoor - air) / 1000.
+                    costs[j] += c_e * flow / AIR * 200. * 2. / .9
                 if occupied[t]:
-                    # Tính cả phần sưởi hoặc làm mát cần bù sau đó.
-                    heat = max(0., lo[z]-y) / b
-                    cool = max(0., y-hi[z]) / b
-                    mix = .7*air+.3*outdoor
-                    cold_lift = max(1., air-285.)
-                    bought_cold = c_e*(.30+max(0.,mix-285.))/(3.5*cold_lift)
-                    if outdoor<air-1.:
-                        bought_cold = min(bought_cold, c_e*400./(.9*AIR*(air-outdoor)))
-                    costs[j] += 1000.*(heat*c_g + cool*bought_cold)
-                    y += b*(heat-cool)
+                    # Account for downstream daytime heating or mechanical cooling offsets.
+                    heat = max(0., lo[z] - y) / b
+                    cool = max(0., y - hi[z]) / b
+                    mix = .7 * air + .3 * outdoor
+                    cold_lift = max(1., air - 285.)
+                    bought_cold = c_e * (.30 + max(0., mix - 285.)) / (3.5 * cold_lift)
+                    if outdoor < air - 1.:
+                        bought_cold = min(bought_cold, c_e * 400. / (.9 * AIR * (air - outdoor)))
+                    costs[j] += 1000. * (heat * c_g + cool * bought_cold)
+                    y += b * (heat - cool)
                 air = y
-                slab += (air-slab)/24.
-        j = 2 if costs[2]<costs[1] else 1
-        dampers[z] = 1. if j==2 else .1
-        total += costs[j]-costs[0]
+                slab += (air - slab) / 24.
+        j = 2 if costs[2] < costs[1] else 1
+        dampers[z] = 1. if j == 2 else .1
+        total += costs[j] - costs[0]
     return total, dampers
 
 
+# ---------------------------------------------------------------------------
+# Occupancy and departure observers
+# ---------------------------------------------------------------------------
 def arrival_limits(rate, load, changes, area, seats):
-    """Ước lượng số người vào từng phòng từ dữ liệu buổi sáng."""
+    """Infer per-zone upper occupancy bounds from morning thermal load transients."""
     length, rooms = rate.shape
     fallback = np.full(rooms, seats, dtype=int)
     events = np.flatnonzero(changes > 0)
@@ -607,32 +622,32 @@ def arrival_limits(rate, load, changes, area, seats):
             or changes.max() > rooms):
         return fallback, None
 
-    # Dùng bốn tốc độ giảm khác nhau để mô tả phần nhiệt còn lưu trong phòng.
+    # Four exponential decay bases model slow heat storage across room surfaces.
     memory = []
     for decay in (.12, .68, .90, .985):
         history = np.zeros_like(rate[1:])
         for i in range(1, length - 1):
-            history[i] = decay * history[i-1] + rate[i-1]
+            history[i] = decay * history[i - 1] + rate[i - 1]
         memory.append(history)
     features = [rate[1:], -rate[:-1]] + [-h for h in memory]
     design = np.stack(features, axis=-1).transpose(1, 0, 2)
     design *= area[:, None, None]
-    design = np.concatenate((design, np.ones((rooms, length-1, 1))), axis=2)
+    design = np.concatenate((design, np.ones((rooms, length - 1, 1))), axis=2)
     target = np.diff(load, axis=0).T
     prior = np.array([23., 12.06, .18, .16, .12, .08, 0.])
     spread = np.array([3., .5, .3, .3, .3, .3, 10.])
-    regularizer = np.diag((4. / spread)**2)
+    regularizer = np.diag((4. / spread) ** 2)
     transpose = design.transpose(0, 2, 1)
     try:
         projection = np.linalg.solve(transpose @ design + regularizer, transpose)
     except np.linalg.LinAlgError:
         return fallback, None
-    residual = np.eye(length-1) - design @ projection
+    residual = np.eye(length - 1) - design @ projection
     baseline = design @ prior - target
     signal = (residual @ baseline[:, :, None])[:, :, 0]
 
-    # Chỉ thử các lượt đến phù hợp với số người tăng ở từng thời điểm.
-    single = 70.**2 * residual[:, events, events] - 140. * signal[:, events]
+    # Restrict candidate arrival times to steps with positive occupancy increments.
+    single = 70. ** 2 * residual[:, events, events] - 140. * signal[:, events]
     index = np.argmin(single, axis=1)
     row = np.arange(rooms)
     scores = [np.zeros(rooms), single[row, index]]
@@ -642,7 +657,7 @@ def arrival_limits(rate, load, changes, area, seats):
         allowed = (left != right) | (changes[events[left]] >= 2)
         left, right = left[allowed], right[allowed]
         pair = single[:, left] + single[:, right]
-        pair += 2. * 70.**2 * residual[:, events[left], events[right]]
+        pair += 2. * 70. ** 2 * residual[:, events[left], events[right]]
         scores.append(np.min(pair, axis=1, initial=np.inf))
         np.minimum.at(containing.T, left, pair.T)
         np.minimum.at(containing.T, right, pair.T)
@@ -650,32 +665,33 @@ def arrival_limits(rate, load, changes, area, seats):
     costs = np.stack(scores, axis=1)
     fitted = costs.argmin(axis=1)
     best = costs.min(axis=1)
-    # Nếu còn người chưa xác định được phòng, cần kiểm tra kỹ hơn trước khi hạ giới hạn.
+    # Require clear separation before tightening capacity bounds when occupants are unassigned.
     extra_cost = containing - best[:, None]
     rank = changes[events].astype(int) - 1
     allowance = np.sort(extra_cost, axis=0)[rank, np.arange(len(events))].max()
-    more = np.arange(seats+1)[None, :] > fitted[:, None]
+    more = np.arange(seats + 1)[None, :] > fitted[:, None]
     gap = np.min(np.where(more, costs, np.inf), axis=1) - best
     baseline[row, events[index]] -= 70. * (fitted == 1)
     error = (residual @ baseline[:, :, None])[:, :, 0]
-    rms = np.sqrt(np.mean(error**2, axis=1))
+    rms = np.sqrt(np.mean(error ** 2, axis=1))
     capacity = prior[0] - (projection[:, 0] * baseline).sum(axis=1)
     capacity = np.where((capacity > 15.) & (capacity < 36.), capacity, np.nan)
-    # Ở phòng lớn, nhiệt do một người tỏa ra có thể quá nhỏ để đo được.
+    # Large zones attenuate the 70 W single-occupant thermal step below noise level.
     resolvable = area * capacity * .025 < 70.
-    trusted = ((gap > allowance + np.maximum(900., 36.*rms**2)) & resolvable
+    trusted = ((gap > allowance + np.maximum(900., 36. * rms ** 2)) & resolvable
                & (area > 2.) & (rms < 6.) & (np.max(np.abs(error), axis=1) < 25.))
     return np.where(trusted, fitted, seats), capacity
 
 
 class DepartureObserver:
-    """Ước lượng phòng nào có người rời đi khi tổng số người giảm."""
+    """Online RLS thermal-balance observer that identifies zone occupancy departures."""
+
     def __init__(self, cells, conservative_exits=False, transient_guard=False):
         self.transient_guard = transient_guard
         self.conservative_exits = conservative_exits
         self.exit_samples = []
         n = len(cells)
-        # Ước lượng ban đầu là 23 W/K cho mỗi mét vuông.
+        # Initial zone heat capacity density is 23 W/K per square meter.
         self.air_scale = .04 * cells * 23.
         self.response = np.tile([1., .59, 0., 0.], (n, 1))
         self.cov = np.tile(np.diag(1. / np.square([600., 600., 1500., 1500.])), (n, 1, 1))
@@ -692,7 +708,8 @@ class DepartureObserver:
         self.uncontested = np.zeros(n, dtype=np.int32)
 
     def observe(self, y, previous, flow, outlet, count, tick, opening, closing, step):
-        # Chênh lệch nhiệt độ ở bước t ứng với lệnh t-2 và số người ở bước t-1.
+        """Update departure counts and thermal-balance RLS parameters from current measurements."""
+        # Temperature change at step t aligns with action at t-2 and occupant count at t-1.
         heat = self.flow * (self.outlet - y)
         self.flow[:] = flow
         self.outlet[:] = outlet
@@ -700,7 +717,7 @@ class DepartureObserver:
         self.drop = self.previous_count - count
         self.previous_count = count
         self.peak = max(self.peak, count)
-        # Đặt lại bộ đếm khi đổi ca hoặc có người đến muộn.
+        # Reset departure counters at shift boundaries or afternoon occupancy arrivals.
         if tick <= opening or tick >= closing or (tick >= 13 * 12 + 2 and self.drop < 0):
             self.departures.fill(0)
             self.uncontested.fill(0)
@@ -715,10 +732,10 @@ class DepartureObserver:
             error = rate - np.sum(features * self.response, axis=1)
             watts = (error - self.drift) / np.clip(self.response[:, 0], .6, 1.25)
             if drop > 0 and self.drop >= 0 and max(13 * 12, opening) + 2 <= tick < closing:
-                # Một người rời phòng làm tải nhiệt giảm khoảng 70 W.
+                # Each departing occupant removes roughly 70 W of internal sensible heat.
                 score = np.abs(watts + 70.) / 16. + np.maximum(0., self.noise - 8.) / 15.
                 score += np.abs(change) / 4000.
-                # Bỏ qua phòng vừa thay đổi công suất lớn.
+                # Ignore zones undergoing large HVAC power transients.
                 score[np.abs(change) > 350.] = np.inf
                 score[self.air_scale <= 0.] = np.inf
                 order = np.argsort(score)
@@ -728,12 +745,12 @@ class DepartureObserver:
                 selected = order[:drop]
                 selected = selected[score[selected] <= limit]
                 if self.transient_guard:
-                    # Kiểm tra cả bước trước vì tác động của van có thể kéo dài.
+                    # Also exclude zones whose previous step had a large power change.
                     selected = selected[np.abs(features[selected, 3]) <= 350.]
                 if self.conservative_exits:
                     selected = self.confirm_exits(selected, watts, change, drop)
                 self.departures[selected] += 1
-            # Hạn chế dùng các mẫu có sai số lớn để cập nhật mô hình.
+            # Exclude unexplained jump outliers when updating the heat-balance RLS filter.
             learn = (np.abs(watts) < 35.) | (np.abs(change) > 500.)
             proj = np.einsum("nij,nj->ni", self.cov, features)
             gain = proj / (1. + np.sum(proj * features, axis=1))[:, None]
@@ -748,7 +765,7 @@ class DepartureObserver:
         features[:, 3] = change
 
     def confirm_exits(self, selected, watts, change, drop):
-        """Dùng các lần rời phòng đã ghi nhận để kiểm tra trường hợp chưa rõ."""
+        """Filter ambiguous departures against the median residual signature of confirmed exits."""
         seats = max(1, math.ceil(self.peak / len(watts)))
         plausible = ((self.departures < seats) & (watts < -35.) & (watts > -175.)
                      & (np.abs(change) <= 350.) & (self.noise < 17.5))
@@ -760,7 +777,7 @@ class DepartureObserver:
         if len(self.exit_samples) < 8:
             return selected[:0]
 
-        # Trung vị ít bị ảnh hưởng bởi các lần đổi tốc độ quạt đột ngột.
+        # Median and MAD reject outliers caused by discrete fan speed steps.
         sample = np.asarray(self.exit_samples)
         center = np.median(sample)
         spread = 1.4826 * np.median(np.abs(sample - center))
@@ -769,7 +786,7 @@ class DepartureObserver:
         return selected[matches & plausible[selected]]
 
     def one_step(self, y):
-        """Ước lượng nhiệt độ sau một bước bằng cân bằng nhiệt."""
+        """Predict one-step zone air temperature from the heat-balance model."""
         scale = np.maximum(1., self.air_scale)
         gain = np.clip(self.response[:, 0], .6, 1.25)
         net = self.flow * (self.outlet - y) - self.last_heat
@@ -778,7 +795,7 @@ class DepartureObserver:
         return y + rate
 
     def inverse_load(self, y, tick, opening):
-        """Tính nhiệt độ khi không cấp thêm nhiệt và mức thay đổi trên mỗi watt."""
+        """Compute predicted state, zero-flow baseline temperature, and thermal sensitivity."""
         scale = np.maximum(1., self.air_scale)
         alpha = np.clip(self.response[:, 0], .6, 1.25)
         power = self.last_heat
@@ -796,7 +813,7 @@ class DepartureObserver:
         return x, x + gain * intrinsic, gain
 
     def vacant(self):
-        # Tạm chia đều số người cao nhất đã ghi nhận cho các phòng.
+        """Return a boolean mask of zones whose confirmed departures match estimated capacity."""
         n = len(self.departures)
         seats = max(1, math.ceil(self.peak / n))
         if self.peak < .7 * seats * n or seats > 2:
@@ -804,8 +821,23 @@ class DepartureObserver:
         return self.departures >= seats
 
 
+# ---------------------------------------------------------------------------
+# Receding-horizon controller
+# ---------------------------------------------------------------------------
+def _numeric_suffix(name: str) -> int:
+    """Parse trailing integer suffix from an AHU or zone identifier."""
+    return int(name.rsplit("_", 1)[1])
+
+
 class ZonePolicy:
-    def __init__(self, building_meta_data, action_spec, config=None):
+    """Receding-horizon adaptive MPC controller with per-zone RLS and departure observation."""
+
+    def __init__(
+        self,
+        building_meta_data: dict[str, Any],
+        action_spec: Any,
+        config: Settings | None = None,
+    ) -> None:
         m = building_meta_data
         self.cfg = config or V4_ADAPTIVE_MPC_SETTINGS
         self.lo, self.hi = map(float, m["comfort_temp_window"])
@@ -815,14 +847,13 @@ class ZonePolicy:
         self.norm = m["observation_normalization_metadata"]
         self.n_cont = int(m["n_continuous_action"])
         self.n_disc = int(m["n_discrete_action"])
-        number = lambda s: int(s.rsplit("_", 1)[1])
-        ahus = sorted(m["ahu_zone_assignments"], key=number)
+        ahus = sorted(m["ahu_zone_assignments"], key=_numeric_suffix)
         self.k = len(ahus)
         zones = []
         self.groups = []
         for ahu in ahus:
             start = len(zones)
-            zones.extend(sorted((number(s) for s in m["ahu_zone_assignments"][ahu]), key=int))
+            zones.extend(sorted((_numeric_suffix(s) for s in m["ahu_zone_assignments"][ahu]), key=int))
             self.groups.append(slice(start, len(zones)))
         self.n = len(zones)
         vavs = [f"VAV_{z}" for z in zones]
@@ -866,8 +897,6 @@ class ZonePolicy:
         self.head_min = float(native_min[self.head])
         self.head_max = float(native_max[self.head])
 
-        self.theta = np.tile([.018, .115, .31, .05, .3, .08], (self.n, 1))
-        self.P = np.tile(np.diag([1e-5, 1e-3, 1e-3, 1e-3, 1e-2, 1e-3]), (self.n, 1, 1))
         self.room_cells = np.zeros(self.n)
         self.exterior = np.zeros(self.n)
         grid = np.asarray(m.get("zone_map"))
@@ -878,11 +907,22 @@ class ZonePolicy:
                 near = ndimage.binary_dilation(grid == 2, iterations=2)
                 self.exterior = np.bincount(labels[near], minlength=total + 1)[zones]
         self.is_ext = (self.exterior > 0) if np.any(self.room_cells > 0) else np.ones(self.n, dtype=bool)
+        self.ones = np.ones(self.n)
+        self.zeros = np.zeros(self.n)
+        self.vent_horizon = np.arange(60)
+        self.supply_grid = np.arange(285., 306., 1.) if self.cfg.dense_supply else np.arange(285., 294., 2.)
+        self.heat_only = np.array([305.])
+        self.reset()
+
+    def reset(self) -> None:
+        """Restore initial thermal priors, observers, and episode state."""
+        self.theta = np.tile([.018, .115, .31, .05, .3, .08], (self.n, 1))
+        self.P = np.tile(np.diag([1e-5, 1e-3, 1e-3, 1e-3, 1e-2, 1e-3]), (self.n, 1, 1))
         self.cold_protection = np.ones(self.n, dtype=bool)
         self.observer = None
         if self.cfg.room_setback:
             self.observer = DepartureObserver(self.room_cells, self.cfg.conservative_exits,
-                                             self.cfg.transient_guard)
+                                              self.cfg.transient_guard)
         self.setback = np.zeros(self.n)
         self.start_gain = None
         self.morning = []
@@ -906,15 +946,12 @@ class ZonePolicy:
         self.last_discharge = np.zeros(self.n)
         self.bias = np.zeros(self.n)
         self.error_scale = np.full(self.n, .12)
-        self.ones = np.ones(self.n)
-        self.zeros = np.zeros(self.n)
         self.start_heat = np.zeros(self.n, bool)
         self.start_cool = np.zeros(self.n, bool)
         self.day = None
         self.yesterday_hot = self.today_hot = False
         self.cool_steps = 0
         self.weather_history = np.full(288, np.nan)
-        self.vent_horizon = np.arange(60)
         self.seen_today = self.holiday = self.left = False
         self.max_occupants = 0.
         self.occupancy_scale = 1
@@ -922,19 +959,19 @@ class ZonePolicy:
         self.prediction_error = np.full((2, self.n), .06)
         self.forecast_tick = -2
         self.pending_forecasts = [None, None]
-        self.risk_variance = np.full(self.n, .20**2)
+        self.risk_variance = np.full(self.n, .20 ** 2)
         self.guard_error = self.error_scale
         self.late_arrival = False
-        self.supply_grid = np.arange(285., 306., 1.) if self.cfg.dense_supply else np.arange(285., 294., 2.)
-        self.heat_only = np.array([305.])
 
     def decode(self, value, field):
+        """Convert normalized observation values back to native physical units."""
         stats = self.norm.get(field)
         if stats is None:
             return value
         return value * stats["sample_std"] + stats["sample_mean"]
 
     def regret_rates(self, tick, day):
+        """Return normalized marginal regret weights (c_e, c_g) per J for electricity and gas."""
         hour = (tick // 12) % 24
         pe_cents = WEEKDAY_PRICE[hour] if day < 5 else WEEKEND_PRICE[hour]
         pe = pe_cents / 3.6e8
@@ -948,6 +985,7 @@ class ZonePolicy:
         return c_e, c_g
 
     def schedule(self, obs, outdoor):
+        """Decode cyclic time, occupancy count, holiday state, and steps until next open."""
         def phase(prefix, period):
             s = float(obs[self.index[prefix + "_sin_000"]])
             c = float(obs[self.index[prefix + "_cos_000"]])
@@ -988,24 +1026,26 @@ class ZonePolicy:
         return tick, scheduled, occupied, until, count
 
     def features(self, y, slab, outdoor, scheduled):
+        """Construct the 6-element thermal regression feature vector for each zone."""
         heat = self.last_flow * (self.last_discharge - y) / 1000.
         return np.column_stack((outdoor - y, heat, slab - y, y.mean() - y,
                                 self.ones * scheduled, self.ones))
 
     def estimate(self, y, outdoor, scheduled, near):
+        """Update the 6-parameter per-zone RLS thermal model and predict one-step air temperature."""
         if self.prev_y is None:
             valid = self.room_cells > 50
             scale = 1. - .65 * np.clip((outdoor - 278.) / 15., 0., 1.)
             self.theta[valid, 0] = np.clip(1.1 * self.exterior[valid] / self.room_cells[valid], 0., .05)
             self.theta[valid, 1] = np.clip(scale * 1000. / self.room_cells[valid], .01, .5)
             if self.cfg.capacity_prior:
-                # Ước lượng ban đầu dựa vào diện tích phòng và lưu lượng gió thiết kế.
+                # Set an initial heating-gain prior from zone area and design airflow.
                 capacity = .04 * 23. * self.room_cells[valid] + self.last_full[valid]
                 minimum = np.clip(1000. / capacity, .01, .5)
                 self.theta[valid, 1] = np.maximum(self.theta[valid, 1], minimum)
             self.slab = y.copy()
         if self.history_phi is not None:
-            # Dữ liệu lưu ở bước trước đã tính đến độ trễ của cảm biến.
+            # Align stored features from step t-2 with the delayed zone temperature response.
             phi = self.history_phi
             dy = y - self.prev_y
             ok = np.isfinite(dy) & (np.abs(dy) < 3.)
@@ -1029,11 +1069,12 @@ class ZonePolicy:
         return x
 
     def interval(self, x, outdoor, scheduled, occupied, until, lower, upper, heat_cap, cool_cap):
+        """Compute feasible thermal power bounds [qlo, qhi] in kW across the planning horizon."""
         cfg = self.cfg
         qlo = np.full(self.n, -np.inf)
         qhi = np.full(self.n, np.inf)
         if occupied or until <= 2:
-            # So sánh hai lần dự báo với công suất 0 kW và 1 kW.
+            # Estimate linear sensitivity by comparing 0 kW and 1 kW two-step rollouts.
             free = forecast(self.theta, x, self.slab, outdoor, scheduled, 2, self.zeros, 0)
             unit = forecast(self.theta, x, self.slab, outdoor, scheduled, 2, self.ones, 0)
             gain = np.maximum(unit - free, 1e-4)
@@ -1083,7 +1124,7 @@ class ZonePolicy:
         if cfg.schedule_edges and not occupied and outdoor < 253.15 and until <= min(36, cfg.max_heat_lead):
             emergency = x < lower - 8.5
             if cfg.recovery_reserve:
-                # Khi phòng đã gần đủ ấm, cùng lượng gió sẽ cấp ít nhiệt hơn.
+                # Account for reduced convective heating capacity as zone air warms toward setpoint.
                 lift = (DISCHARGE_MAX - lower) / np.maximum(.5, DISCHARGE_MAX - x)
                 available = np.minimum(1., lift) * heat_cap * cfg.capacity_fraction
                 rise = np.maximum(.05, self.theta[:, 1] * available)
@@ -1091,17 +1132,17 @@ class ZonePolicy:
                 emergency &= until <= reserve
             qlo = np.maximum(qlo, np.where(emergency, heat_cap, -np.inf))
         if cfg.load_matching and not occupied and 3 < until <= cfg.max_heat_lead:
-            # Kiểm tra lại thời gian cần sưởi để tránh bật máy quá sớm.
+            # Delay morning preheating until the remaining time fits the required recovery margin.
             heating = qlo > 0.
             if np.any(heating):
                 lift = (DISCHARGE_MAX - lower) / np.maximum(.5, DISCHARGE_MAX - x)
                 available = heat_cap * np.clip(lift, 0., 1.) * cfg.capacity_fraction
                 rise = np.maximum(.05, self.theta[:, 1] * available)
-                # Chừa thời gian cho nhiệt thất thoát qua tường và nhiệt truyền vào sàn.
+                # Reserve steps for envelope conduction losses and slab heat absorption.
                 reserve = 6. + np.ceil(4. * np.maximum(0., lower - x) / rise)
                 qlo = np.where(heating & (until > reserve), -np.inf, qlo)
         if cfg.recovery_qp and not occupied and 2 < until <= 48 and np.any(x > self.lo + .8):
-            # Bỏ qua các phòng đang cần sưởi.
+            # Preserve preheating requirements for zones already demanding heat.
             cooling = opening_cooling(x, self.slab, self.theta, self.bias, outdoor,
                                       upper, cool_cap, until)
             qhi = np.where(qlo > 0., np.inf, cooling)
@@ -1115,7 +1156,7 @@ class ZonePolicy:
         return plant_choice_orig(x, full, lower, upper, outside, water, setpoints, cold_bleed, band_lo)
 
     def dispatch_cost(self, g, x, outside, plan, flow, water_flow, discharge, margin, c_e, c_g):
-        """Ước tính chi phí vận hành và mức phạt khi nhiệt độ vượt giới hạn."""
+        """Estimate normalized operating cost and comfort regret for a candidate AHU dispatch."""
         sat, pressure, recirc = plan
         if self.cfg.exact_physics:
             fsum = flow.sum()
@@ -1152,7 +1193,7 @@ class ZonePolicy:
         return energy_cost + comfort
 
     def economic_choice(self, g, x, full, qlo, qhi, outside, water, cold, plan, values, lower, upper, c_e, c_g):
-        """So sánh chạy đủ tải, giảm tải, giới hạn áp suất và tắt máy."""
+        """Compare nominal dispatch, relaxed bands, fan pressure caps, and turning the AHU off."""
         cfg = self.cfg
         is_ext_g = self.is_ext[g] if cfg.ext_aware else self.cold_protection[g]
         margin = cfg.margin_scale * np.clip(.035 + .8 * self.guard_error[g], .05, .20) - self.setback[g]
@@ -1196,6 +1237,7 @@ class ZonePolicy:
 
     def sequence_choice(self, g, x, full, qlo, qhi, outside, water, cold, plan, values,
                         lower, upper, margin, c_e, c_g):
+        """Select optimal AHU candidate over a 3-stage trajectory horizon."""
         options = [(None, None), (plan, values)]
         gain = self.forecast_gain[g]
         raw_lo = qlo - (lower[g] - self.lo + self.setback[g]) / gain
@@ -1203,7 +1245,7 @@ class ZonePolicy:
         requests = [(raw_lo, raw_hi, 2000.)]
         if plan[1] > 210.:
             requests.append((qlo, qhi, max(200., 0.45 * plan[1])))
-        # Thử thêm lệnh có thể đưa phòng về khoảng cho phép sau một bước.
+        # Include an immediate one-step band recovery candidate.
         instant_gain = self.theta[g, 1]
         requests.append(((lower[g] - self.next_free[g]) / instant_gain,
                          (upper[g] - self.next_free[g]) / instant_gain, 2000.))
@@ -1231,7 +1273,7 @@ class ZonePolicy:
             supply = min(mixed, sat)
             fan = volume / AIR * pressure * (2. - recirc) / .9
             chiller = volume * (mixed - supply) / 3.5
-            head = np.clip((wf.max() / WATER)**2, .02, 20.)
+            head = np.clip((wf.max() / WATER) ** 2, .02, 20.)
             pump = wf.sum() / 4.18e6 * head * 1.e5 / .98
             energy[i] = c_e * (fan + chiller + pump) + c_g * np.maximum(0., air * (discharge - supply)).sum()
         best = choose_sequence(x, self.slab[g], self.theta[g], self.bias[g], outside, self.building_mean,
@@ -1239,8 +1281,8 @@ class ZonePolicy:
                                self.cfg.w_comf * .6 / self.n)
         return options[best]
 
-
     def blend_temperature(self, y, estimate, tick):
+        """Fuse linear RLS predictions with the physics heat-balance observer and update uncertainty."""
         if self.forecast_tick == tick - 1 and self.predicted_pair is not None:
             residual = np.minimum(np.abs(self.predicted_pair - y), .5)
             self.prediction_error += (residual - self.prediction_error) / 12.
@@ -1252,21 +1294,21 @@ class ZonePolicy:
         valid = (self.room_cells > 50) & (np.abs(balance - y) < 3.)
         fused = estimate + np.where(valid, fraction * (balance - estimate), 0.)
         if self.cfg.measured_margins:
-            # Chỉ so sánh khi đã nhận được số đo đúng với thời điểm dự báo.
+            # Compare against the two-step-delayed forecast stored when actions were issued.
             past = self.pending_forecasts[self.t % 2]
             if past is not None and past[0] == self.t - 2:
                 innovation = np.minimum(np.abs(y - past[1]), 1.)
-                self.risk_variance += (innovation**2 - self.risk_variance) / 12.
-                # Nếu hai dự báo chênh nhau nhiều thì tăng lại khoảng dự phòng.
+                self.risk_variance += (innovation ** 2 - self.risk_variance) / 12.
+                # Widen safety margin when the fused and balance predictions diverge.
                 uncertainty = np.sqrt(self.risk_variance) + np.abs(fused - balance)
                 self.guard_error = np.where(valid, np.minimum(uncertainty, self.error_scale),
                                             self.error_scale)
             else:
-                self.risk_variance.fill(.20**2)
+                self.risk_variance.fill(.20 ** 2)
         return fused
 
     def realized_outlet(self, y):
-        """Tính lại nhiệt độ gió cấp khi đã có số đo gió hồi."""
+        """Recompute realized VAV discharge temperatures from actual mixed return air."""
         delivered = self.last_discharge.copy()
         for a, group in enumerate(self.groups):
             flow = self.last_flow[group]
@@ -1281,7 +1323,7 @@ class ZonePolicy:
         return delivered
 
     def startup_balance(self, y, full, oats, native, discrete, dampers, valves, tick, previous_heat):
-        """Dựa vào lần giảm nhiệt đầu tiên để chỉnh lượng gió lúc mở cửa."""
+        """Refine AHU static pressure and dampers from early morning cooldown observations."""
         o = self.observer
         i = tick - self.open
         area = self.room_cells * .04
@@ -1290,9 +1332,9 @@ class ZonePolicy:
         heat = o.last_heat
         if i == 0:
             self.start_gain = None
-            g = (rate-prior) / np.minimum(-1., heat)
-            valid = ((np.abs(previous_heat)<1.) & (rate<-.5) & (np.abs(prior)<.08)
-                     & (area*g > 1./35.) & (area*g < 1./16.) & (area>2.))
+            g = (rate - prior) / np.minimum(-1., heat)
+            valid = ((np.abs(previous_heat) < 1.) & (rate < -.5) & (np.abs(prior) < .08)
+                     & (area * g > 1. / 35.) & (area * g < 1. / 16.) & (area > 2.))
             if not np.any(valid):
                 return
             self.start_gain = np.where(valid, g, 0.)
@@ -1302,38 +1344,38 @@ class ZonePolicy:
         gain = self.start_gain
         if i == 1:
             fitted = (rate - gain * (heat - previous_heat)) / np.minimum(-.1, prior)
-            self.start_gain = gain = np.where(np.abs(fitted-self.persistence) < .05, gain, 0.)
+            self.start_gain = gain = np.where(np.abs(fitted - self.persistence) < .05, gain, 0.)
             self.persistence = np.clip(fitted, .3, .8)
-        # Tính thêm nhiệt từ đèn và thiết bị khi bắt đầu giờ làm việc.
+        # Include startup internal heat gains from lighting and equipment at occupancy open.
         jump = 8. * area
-        change = o.flow * (o.outlet-y) - heat + (jump if i==1 else 0.)
-        pending = (self.persistence*rate + gain*change) / (1. + gain*o.flow)
+        change = o.flow * (o.outlet - y) - heat + (jump if i == 1 else 0.)
+        pending = (self.persistence * rate + gain * change) / (1. + gain * o.flow)
         state = y + pending
-        net = (jump if i==0 else 0.) - o.flow*(o.outlet-state)
-        free = state + self.persistence*pending + gain*net
-        target = self.hi - (.24 if i==0 else .14)
+        net = (jump if i == 0 else 0.) - o.flow * (o.outlet - state)
+        free = state + self.persistence * pending + gain * net
+        target = self.hi - (.24 if i == 0 else .14)
         for a, g in enumerate(self.groups):
             sat = native[self.sat[a]]
-            if (not discrete[a] or np.any(valves[g]) or oats[a]<self.hi
-                    or sat >= target-1. or native[self.recirc[a]] < .69):
+            if (not discrete[a] or np.any(valves[g]) or oats[a] < self.hi
+                    or sat >= target - 1. or native[self.recirc[a]] < .69):
                 continue
             base = self.last_flow[g]
-            valid = (gain[g]>0.) & (state[g] > self.lo) & (state[g] < self.hi + .75)
+            valid = (gain[g] > 0.) & (state[g] > self.lo) & (state[g] < self.hi + .75)
             if not np.any(valid):
                 continue
-            request = (free[g]-target) / (np.maximum(gain[g],1.e-6)*(target-sat))
-            # Giữ lại một phần lưu lượng cũ để tránh chỉnh quá tay.
-            want = np.where(valid, np.clip(request, .55*base, np.minimum(1.4*base,full[g])),base)
-            ratio = np.clip(np.max(want / full[g]),math.sqrt(.1),1.)
-            flow = np.maximum(want, .1*ratio*full[g])
-            mixed = .7*np.dot(flow,state[g])/flow.sum() + .3*oats[a]
+            request = (free[g] - target) / (np.maximum(gain[g], 1.e-6) * (target - sat))
+            # Clamp airflow changes relative to the prior step to avoid abrupt oscillations.
+            want = np.where(valid, np.clip(request, .55 * base, np.minimum(1.4 * base, full[g])), base)
+            ratio = np.clip(np.max(want / full[g]), math.sqrt(.1), 1.)
+            flow = np.maximum(want, .1 * ratio * full[g])
+            mixed = .7 * np.dot(flow, state[g]) / flow.sum() + .3 * oats[a]
             if mixed >= sat:
-                native[self.press[a]] = 2000.*ratio**2
-                dampers[g] = flow / (ratio*full[g])
+                native[self.press[a]] = 2000. * ratio ** 2
+                dampers[g] = flow / (ratio * full[g])
                 self.last_flow[g] = flow
 
     def opening_flow(self, y, full, oats, native, discrete, dampers, valves, tick):
-        """Giảm gió lúc mở cửa nếu phòng đã đủ mát."""
+        """Trim opening airflow when zones are already cooling into the comfort band."""
         state, free, gain = self.observer.inverse_load(y, tick, self.open)
         target = self.hi - .25 * (self.hi - self.lo)
         for a, g in enumerate(self.groups):
@@ -1343,7 +1385,7 @@ class ZonePolicy:
                 continue
             flow = self.last_flow[g]
             demand = np.maximum(0., free[g] - target) / (gain[g] * (target - sat))
-            # Lần đo đầu chưa ổn định nên chỉ giảm tối đa 25% lưu lượng.
+            # Cap opening reduction at 25% because early transient estimates are noisy.
             limit = np.maximum(.75 * flow, demand)
             valid = (self.room_cells[g] > 50) & (state[g] < self.hi) & (y[g] > self.hi)
             want = np.where(valid, np.minimum(flow, limit), flow)
@@ -1354,25 +1396,25 @@ class ZonePolicy:
                 recirc = native[self.recirc[a]]
                 mixed = recirc * np.dot(state[g], actual) / actual.sum() + (1. - recirc) * oats[a]
                 if mixed >= sat:
-                    native[self.press[a]] = min(2000., 2000. * ratio**2)
+                    native[self.press[a]] = min(2000., 2000. * ratio ** 2)
                     dampers[g] = actual / capacity
                     self.last_flow[g] = actual
 
     def trim_terminals(self, y, x, full, oats, water, native, discrete, dampers, valves, tick):
-        """Kiểm tra lại lượng gió và nước nóng bằng cân bằng nhiệt."""
+        """Trim occupied damper airflows, reheat valves, and chiller reset via heat balance."""
         obs = self.observer
         state, free, gain = obs.inverse_load(y, tick, self.open)
-        # Chừa phần dự phòng cho sai số đo và nhiệt do một người tỏa ra.
+        # Reserve margin for sensor noise plus one nominal 70 W occupant step.
         reserve = np.maximum(.035, np.abs(x - state) + gain * (3. * obs.noise + 70.))
         confident = (self.room_cells > 50) & (reserve < .20)
         if self.cfg.cooling_observer and np.min(oats) >= self.hi:
-            # Chỉ tính thêm 70 W trong khoảng thời gian có thể có người đến.
+            # Add the 70 W arrival reserve only during hours when late arrivals occur.
             stable = (state > self.hi - .5) & (free > self.hi) & (self.setback == 0.)
-            uncertainty = np.abs(x-state) + gain * (4. * obs.noise + 70. * (tick < 13*12 + 2))
+            uncertainty = np.abs(x - state) + gain * (4. * obs.noise + 70. * (tick < 13 * 12 + 2))
             reserve = np.where(stable & confident, np.minimum(reserve, np.maximum(.025, uncertainty)), reserve)
-            # Thay đổi nhẹ mức làm mát để đo phản ứng của phòng khi nhiệt độ ít thay đổi.
+            # Apply small probe excitations during steady cooling to keep sensitivity observable.
             if tick in (self.open + 36, self.open + 60):
-                excitation = np.minimum(.4, np.maximum(0., free-state) * .55)
+                excitation = np.minimum(.4, np.maximum(0., free - state) * .55)
                 measurable = (70. > .025 * obs.air_scale)
                 reserve = np.where(stable & confident & measurable, reserve + excitation, reserve)
         lower = self.lo + reserve - self.setback
@@ -1386,7 +1428,7 @@ class ZonePolicy:
             supply = min(sat, rec * ret + (1. - rec) * oats[a])
             lower_q = (lower[g] - free[g]) / gain[g]
             upper_q = (upper[g] - free[g]) / gain[g]
-            # Giữ lệnh cũ nếu phòng đang dùng gió ngoài để làm mát.
+            # Preserve economizer cooling allocations when outdoor air handles the load.
             cooling = (upper_q < 0.) & (sat < upper[g] - .5) & (sat <= supply)
             heating = (wf > 0.) & (supply < lower[g]) & ~cooling & (lower_q > 0.)
             want_heat = np.maximum(0., lower_q) / np.maximum(.5, DISCHARGE_MAX - lower[g])
@@ -1394,7 +1436,7 @@ class ZonePolicy:
             required = np.where(heating, want_heat, np.where(cooling, want_cool, air))
             want = np.where(confident[g], np.minimum(required, air), air)
             want = np.where(confident[g] & cooling, np.minimum(full[g], required), want)
-            # Phòng có tỷ lệ lưu lượng yêu cầu cao nhất quyết định áp suất chung.
+            # Size common AHU static pressure to the zone requiring the highest flow ratio.
             ratio = max(math.sqrt(.1), np.max(want / full[g]))
             capacity = full[g] * ratio
             new_flow = np.maximum(.1 * capacity, want)
@@ -1407,7 +1449,7 @@ class ZonePolicy:
             new_wf = np.where(confident[g] & heating, np.minimum(wf, coil / lift), wf)
             new_wf[confident[g] & cooling] = 0.
             discharge = np.minimum(DISCHARGE_MAX, new_supply + lift * np.minimum(1., new_wf / new_flow))
-            native[self.press[a]] = min(2000., 2000. * ratio**2)
+            native[self.press[a]] = min(2000., 2000. * ratio ** 2)
             dampers[g], valves[g] = new_flow / capacity, new_wf
             self.last_flow[g], self.last_discharge[g] = new_flow, discharge
             if (self.cfg.cooling_observer and rec >= .699 and sat <= new_supply and not np.any(new_wf)
@@ -1420,7 +1462,7 @@ class ZonePolicy:
                 dampers[g] = exact / (full[g] * math.sqrt(pressure / 2000.))
 
     def morning_load(self, y, tick, count, outdoor, scheduled):
-        """Ghép số đo buổi sáng với lệnh đã gây ra thay đổi nhiệt độ."""
+        """Record morning temperature transients and infer per-zone occupancy caps at 13:05."""
         finish = 13 * 12 + 1
         if not scheduled or tick == self.open or tick >= self.close:
             self.room_limit = None
@@ -1442,14 +1484,14 @@ class ZonePolicy:
         if (seats not in (1, 2) or count < .70 * seats * self.n or counts[0]
                 or np.mean(weather) < self.hi or np.any(np.diff(counts[:-1]) < 0) or counts[-1] > counts[-2]):
             return
-        # Số người ở bước t ảnh hưởng đến nhiệt độ đo ở bước t+1.
+        # Align occupancy increments at step t with temperature response measured at step t+1.
         limits, self.capacity_fit = arrival_limits(np.array(rates), np.array(loads), np.diff(counts[:-1], prepend=0),
                                 .04 * self.room_cells, seats)
         if limits.sum() >= counts[-2]:
             self.room_limit = limits
 
     def verify_drop(self, y, tick, before, prior_drop, previous_heat):
-        """Dùng thêm một số đo để phân biệt người rời phòng với nhiệt độ giảm dần."""
+        """Cross-check ambiguous afternoon departures using a centered 3-step heat-balance pulse."""
         if self.capacity_fit is None or tick < 13 * 12 + 1:
             return
         observer = self.observer
@@ -1471,7 +1513,7 @@ class ZonePolicy:
                 if seats == 2 and unused >= 2:
                     double = (observer.departures == 0) & (np.abs(pulse + 140.) < 20.)
                     departures[available & double] = 2
-                # Giới hạn theo số người thực tế đã rời tòa nhà.
+                # Cap confirmed departures by the remaining unassigned building-level drop.
                 if 0 < departures.sum() <= unused:
                     observer.departures += departures
                     observer.uncontested += departures
@@ -1481,7 +1523,8 @@ class ZonePolicy:
         unused = prior_drop - int(assigned.sum())
         self.check_exit = (previous, innovation, np.abs(jump), unused, assigned > 0)
 
-    def get_action(self, obs):
+    def get_action(self, obs: np.ndarray) -> dict[str, Any]:
+        """Compute normalized continuous and discrete HVAC commands for the current step."""
         obs = np.asarray(obs, dtype=np.float64).reshape(-1)
         cfg = self.cfg
 
@@ -1506,6 +1549,7 @@ class ZonePolicy:
         full = np.maximum(1e-5, full_raw)
 
         tick, scheduled, occupied, until, count = self.schedule(obs, outdoor)
+        previous_heat = self.zeros
         if self.observer is not None:
             delivered = self.realized_outlet(y) if cfg.reconcile_heat else self.last_discharge
             if cfg.cooling_observer:
@@ -1540,11 +1584,11 @@ class ZonePolicy:
             previous = self.weather_history[indices]
             yesterday_now = self.weather_history[tick]
             anomaly = outdoor - yesterday_now if np.isfinite(yesterday_now) else 0.
-            predicted = np.where(np.isfinite(previous), previous + anomaly*np.exp(-self.vent_horizon/72.), outdoor)
+            predicted = np.where(np.isfinite(previous), previous + anomaly * np.exp(-self.vent_horizon / 72.), outdoor)
             predicted[0] = outdoor
-            work = ((self.day+horizon//288)%7<5) & (indices>=self.open) & (indices<self.close)
+            work = ((self.day + horizon // 288) % 7 < 5) & (indices >= self.open) & (indices < self.close)
             if self.holiday or self.left:
-                work[horizon<288] = False
+                work[horizon < 288] = False
             if np.any(work):
                 vent_preview = (predicted, work)
         self.weather_history[tick] = outdoor
@@ -1582,7 +1626,7 @@ class ZonePolicy:
         qlo, qhi = self.interval(x, outdoor, scheduled, occupied, until, lower_vec, upper_vec, heat_cap, cool_cap)
 
         if cfg.cooling_ramp and not occupied and until == 2 and np.any(qhi < 0.):
-            # Chia việc làm mát trước giờ mở cửa thành hai bước.
+            # Split mechanical pre-cooling before occupancy start into two equal steps.
             state, free, gain = self.observer.inverse_load(y, tick, self.open)
             target = upper_vec + np.maximum(0., free - upper_vec) * .40
             required = np.maximum(0., free - target) / gain
@@ -1593,11 +1637,11 @@ class ZonePolicy:
         recovery_floor = None
         starting = scheduled and occupied and self.open <= tick < self.open + 6
         if cfg.inverse_start and ((until == 1 and not occupied) or starting):
-            # Theo dõi những phòng còn lạnh lúc mở cửa.
+            # Enforce minimum morning heating power for zones below comfort lower bound at open.
             state, free, gain = self.observer.inverse_load(y, tick, self.open)
             valid = (self.room_cells > 50) & (state > 250.) & (state < 335.)
             heat = (lower_vec - free) / (1000. * gain)
-            # Đổi lưu lượng về công suất tại nhiệt độ x để tính lệnh cho cả cụm.
+            # Convert required airflow capacity back to equivalent thermal power at state x.
             heat *= np.maximum(.5, DISCHARGE_MAX - x) / np.maximum(.5, DISCHARGE_MAX - lower_vec)
             if starting:
                 cold_now = valid & (y < self.lo - .5) & (state < self.lo - .5)
@@ -1607,7 +1651,7 @@ class ZonePolicy:
                 if cfg.cooling_ramp:
                     cool = (upper_vec - free) / (1000. * gain)
                     cool *= np.maximum(.5, x - 285.) / np.maximum(.5, upper_vec - 285.)
-                    # Khi phòng vừa hạ nhiệt nhanh, giữ một phần nhu cầu do MPC tính.
+                    # Retain part of the MPC cooling demand when zones cool rapidly.
                     active = valid & (cool < 0.) & (qhi < 0.) & (qlo <= 0.)
                     qhi = np.where(active, np.maximum(-cool_cap, .5 * (qhi + cool)), qhi)
                 qhi = np.maximum(qlo, qhi)
@@ -1616,16 +1660,14 @@ class ZonePolicy:
         native[self.hws] = self.water_min if cfg.adaptive_hws else self.water_max
         discrete = np.zeros(self.n_disc, dtype=np.int32)
         dampers, valves = np.zeros(self.n), np.zeros(self.n)
-        # Khi cụm chạy, cả phòng không cần sưởi hay làm mát vẫn nhận một ít gió.
+        # Keep non-empty zones protected when an AHU runs with minimum 10% damper floors.
         self.cold_protection[:] = self.setback == 0.
         self.last_flow.fill(0.)
         self.last_discharge[:] = x
         evening_trim = self.day < 5 and self.close - 1 <= tick <= self.close
         rem_close = self.close - tick if (self.day < 5 and 1 <= self.close - tick <= 8) else 0
-        eod_coast_groups = None
         if cfg.eod_coast and occupied and rem_close > 0:
-            # Ước tính mức phạt đến cuối ca nếu tắt máy ngay.
-            eod_coast_groups = np.zeros(self.k, dtype=bool)
+            # Estimate remaining end-of-day comfort regret if HVAC systems turn off now.
             air_f = x.copy()
             slab_f = self.slab.copy()
             coast_regret_z = np.zeros(self.n)
@@ -1667,7 +1709,7 @@ class ZonePolicy:
                             x[g], full[g], revised, np.maximum(qhi[g], revised), oats[a],
                             water, sats, cold, self.lo + cfg.heat_margin, c_e, c_g, is_ext=is_ext_g)
                 if self._eod_coast_regret is not None:
-                    # So với chi phí chạy thêm một bước.
+                    # Compare cumulative end-of-day coasting regret against one active step cost.
                     sat_p, pres_p, rec_p = plan
                     fl_p, wf_p, dis_p = values[2], values[1], values[3]
                     fsum_p = fl_p.sum()
@@ -1700,12 +1742,12 @@ class ZonePolicy:
 
         if vent_preview is not None:
             weather, expected_occupancy = vent_preview
-            # Dùng cùng khoảng nhiệt độ cho cả hai cách làm mát.
+            # Apply a symmetric deadband around both heating and cooling night-flush bounds.
             relax = self.setback if cfg.deep_setback else self.zeros
             vent_lo, vent_hi = self.lo + .12 - relax, self.hi - .12 + relax
             mean = float(x.mean())
             for a, g in enumerate(self.groups):
-                if discrete[a] or oats[a] >= x[g].max()-1.:
+                if discrete[a] or oats[a] >= x[g].max() - 1.:
                     continue
                 cost_delta, fraction = ventilation_value(
                     x[g], self.slab[g], self.theta[g], self.bias[g], full[g], mean,
@@ -1720,14 +1762,14 @@ class ZonePolicy:
             self.opening_flow(y, full, oats, native, discrete, dampers, valves, tick)
         if cfg.cooling_observer and tick == self.open:
             self.start_gain = None
-        if cfg.cooling_observer and scheduled and occupied and 0 <= tick-self.open <= 2:
+        if cfg.cooling_observer and scheduled and occupied and 0 <= tick - self.open <= 2:
             self.startup_balance(y, full, oats, native, discrete, dampers, valves, tick, previous_heat)
         if cfg.inverse_trim and self.sequence_active and tick > self.open + 5:
             self.trim_terminals(y, x, full, oats, water, native, discrete, dampers, valves, tick)
         self.cool_steps += int(cooling_step)
         native[self.damper] = dampers
         max_v = float(np.max(valves)) if len(valves) else 0.0
-        # Van cần nhiều nước nhất quyết định áp suất bơm.
+        # Size HWS differential pressure to match the largest zone reheat valve flow.
         if max_v > 0.:
             if cfg.adaptive_hws:
                 head = float(np.clip((1.005 * max_v / WATER) ** 2, max(0.02, self.head_min), self.head_max))
@@ -1755,7 +1797,7 @@ class ZonePolicy:
             native[self.hws] = self.water_max
 
         if cfg.reconcile_heat:
-            # Lưu thông số để tính lại nhiệt cấp khi có số đo tiếp theo.
+            # Record issued supply states to compute realized coil heat at the next step.
             self.return_fraction = native[self.recirc]
             self.outdoor_component = (1. - self.return_fraction) * oats
             self.supply_limit = native[self.sat]
@@ -1764,16 +1806,18 @@ class ZonePolicy:
             self.coil_water = water
 
         if cfg.measured_margins and self.sequence_active:
-            # Đến bước t+2 mới đo được tác động của lệnh ở bước t.
+            # Store prediction against the observation returning two steps later (t+2).
             power = self.last_flow * (self.last_discharge - x) / 1000.
             predicted = self.next_free + self.theta[:, 1] * power
             self.pending_forecasts[self.t % 2] = (self.t, predicted)
         self.t += 1
-        # Đưa các lệnh liên tục về đoạn [-1, 1].
+        # Map native setpoints onto normalized [-1, 1] environment action bounds.
         continuous = 2. * (native - self.min_action) / self.action_span - 1.
         if cfg.robust_guards:
             continuous = np.nan_to_num(continuous, nan=0.0, posinf=1.0, neginf=-1.0)
         continuous = np.clip(continuous, -1., 1.)
         return {"continuous_action": continuous.astype(np.float32), "discrete_action": discrete}
 
+
 AdaptiveMPCV4Policy = ZonePolicy
+

@@ -1,4 +1,4 @@
-"""Standalone v2.1 HVAC control policy with PolicyConfig, Supervisory FSM, and building-wide NumPy execution."""
+"""HVAC control policy delegating to AdaptiveMPCV4Policy by default with Guideline 36 fallback."""
 
 from __future__ import annotations
 
@@ -79,7 +79,7 @@ V23_COOL_DECAY_MIN_OAT_K = 285.0
 
 
 class TransferPolicy:
-    """Vectorized per-zone HVAC controller with Supervisory State Machine, 200 Pa T&R, Economizer, TOU Pre-cool, and HWS Reset."""
+    """Default AdaptiveMPCV4Policy wrapper with automatic fallback to the Guideline 36 controller."""
 
     def __init__(
         self,
@@ -94,7 +94,7 @@ class TransferPolicy:
         share_prior: bool = True,
         use_economic_mpc: bool | None = None,
         economic_planner: Any | None = None,
-        use_adaptive_mpc: bool = True,
+        use_adaptive_mpc: bool | None = None,
         adaptive_mpc_settings: AdaptiveMPCSettings | None = None,
     ) -> None:
         self.metadata = building_meta_data
@@ -103,7 +103,26 @@ class TransferPolicy:
         self.use_rls = bool(use_rls)
         self.use_v23_bleed = self.use_rls if use_v23_bleed is None else bool(use_v23_bleed)
         self.share_prior = bool(share_prior)
-        self.use_adaptive_mpc = bool(use_adaptive_mpc)
+        if use_adaptive_mpc is None:
+            legacy_override = (
+                any(
+                    param is not None
+                    for param in (
+                        config,
+                        thermal_estimator,
+                        use_v23_bleed,
+                        use_per_ahu_rls,
+                        thermal_bank,
+                        use_economic_mpc,
+                        economic_planner,
+                    )
+                )
+                or not use_rls
+                or not share_prior
+            )
+            self.use_adaptive_mpc = True if adaptive_mpc_settings is not None else not legacy_override
+        else:
+            self.use_adaptive_mpc = bool(use_adaptive_mpc)
         self._adaptive_mpc = (
             AdaptiveMPCV4Policy(
                 building_meta_data,
@@ -439,6 +458,8 @@ class TransferPolicy:
         return "transfer"
 
     def reset(self) -> None:
+        if getattr(self, "_adaptive_mpc", None) is not None:
+            self._adaptive_mpc.reset()
         self.ahu_pressure_norm = [-1.0] * self.n_ahu
         self.ahu_cool_integral = [0.0] * self.n_ahu
         self.ahu_t_sup: list[float | None] = [None] * self.n_ahu

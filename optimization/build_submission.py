@@ -1,8 +1,11 @@
-"""Build a self-contained competition notebook from the checked-out policy."""
+"""Build a self-contained Kaggle submission notebook from checked-out policy modules."""
+
+from __future__ import annotations
 
 import argparse
 import json
 from pathlib import Path
+from typing import Any
 
 
 BASELINES = Path(__file__).resolve().parents[1] / "smart_buildings" / "baselines"
@@ -15,7 +18,8 @@ MODULES = (
 )
 
 
-def code_cell(name, source):
+def code_cell(name: str, source: str) -> dict[str, Any]:
+    """Create a Jupyter nbformat v4 code cell dictionary."""
     return {
         "id": name,
         "cell_type": "code",
@@ -26,7 +30,8 @@ def code_cell(name, source):
     }
 
 
-def build_notebook():
+def build_notebook() -> dict[str, Any]:
+    """Assemble the standalone Kaggle notebook dictionary from baseline sources."""
     cells = [
         code_cell(
             "setup",
@@ -53,19 +58,25 @@ policy_dir.mkdir(exist_ok=True)
             "serve",
             """import importlib.util
 
+
 def load_policy_module(name):
     qualified = f"smart_buildings.baselines.{name}"
-    spec = importlib.util.spec_from_file_location(qualified, policy_dir / f"{name}.py")
+    file_path = policy_dir / f"{name}.py"
+    spec = importlib.util.spec_from_file_location(qualified, file_path)
+    if spec is None or spec.loader is None:
+        raise RuntimeError(f"Cannot load module spec for {qualified} from {file_path}")
     module = importlib.util.module_from_spec(spec)
     sys.modules[qualified] = module
     spec.loader.exec_module(module)
     setattr(smart_buildings.baselines, name, module)
     return module
 
+
 """
             + f"for name in {MODULES!r}:\n    load_policy_module(name)\n"
             + """
 from smart_buildings.baselines.transfer_policy import TransferPolicy
+
 
 class CompetitionPolicy(smart_buildings_inference_server.Policy):
     def __init__(self, building_meta_data, action_spec):
@@ -74,6 +85,7 @@ class CompetitionPolicy(smart_buildings_inference_server.Policy):
 
     def get_action(self, obs):
         return self.controller.get_action(obs)
+
 
 smart_buildings_inference_server.SmartBuildingsInferenceServer(CompetitionPolicy).run(
     competition_data_folder=str(competition) + "/"
@@ -92,11 +104,17 @@ smart_buildings_inference_server.SmartBuildingsInferenceServer(CompetitionPolicy
     }
 
 
-if __name__ == "__main__":
+def main() -> None:
+    """Parse CLI arguments and write the packaged submission notebook to disk."""
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("output", type=Path)
+    parser.add_argument("output", type=Path, help="Destination .ipynb notebook path.")
     args = parser.parse_args()
     args.output.write_text(
         json.dumps(build_notebook(), indent=1, ensure_ascii=False) + "\n",
         encoding="utf-8",
     )
+
+
+if __name__ == "__main__":
+    main()
+
